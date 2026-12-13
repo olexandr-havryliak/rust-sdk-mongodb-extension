@@ -31,7 +31,7 @@ impl Config {
         let options: Options = if raw.iter().all(u8::is_ascii_whitespace) {
             Options::default()
         } else {
-            serde_yaml_ng::from_slice(raw).map_err(|e| {
+            serde_saphyr::from_slice(raw).map_err(|e| {
                 // Report the location without including user-supplied values.
                 format!(
                     "invalid semanticrerank extensionOptions at {:?}",

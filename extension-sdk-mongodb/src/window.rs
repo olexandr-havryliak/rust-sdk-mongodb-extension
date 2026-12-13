@@ -1,6 +1,7 @@
 //! Bounded blocking stages which operate on an ordered prefix of the upstream stream.
 
-use crate::{byte_buf, status, sys::*};
+use crate::error::{ExtensionError, Result as ExtensionResult};
+use crate::{byte_buf, status, sys::*, StageContext};
 use bson::Document;
 
 /// One owned BSON document and the associated opaque host metadata.
@@ -12,7 +13,8 @@ pub struct WindowRow {
 }
 
 /// Batch callback that consumes the owned input rows and yields the output order.
-pub type WindowFinish = dyn Fn(Vec<WindowRow>) -> Result<Vec<WindowRow>, String> + Send + Sync;
+pub type WindowFinish =
+    dyn Fn(Vec<WindowRow>, &mut StageContext) -> ExtensionResult<Vec<WindowRow>> + Send + Sync;
 
 /// Parameters of one bounded stage instance.
 pub struct WindowSpec {
@@ -60,7 +62,7 @@ impl WindowExec {
         source: *mut MongoExtensionExecAggStage,
         ctx: *mut MongoExtensionQueryExecutionContext,
         out: *mut MongoExtensionGetNextResult,
-    ) -> Result<*mut MongoExtensionStatus, String> {
+    ) -> ExtensionResult<*mut MongoExtensionStatus> {
         use MongoExtensionGetNextResultCode::*;
         out.write(empty_result(kEOF));
         if self.output.is_none() {
@@ -90,7 +92,9 @@ impl WindowExec {
                     .saturating_add(document.len())
                     .saturating_add(metadata.len());
                 if self.bytes > self.spec.max_bytes {
-                    return Err("stage input exceeds the window byte limit".into());
+                    return Err(ExtensionError::Runtime(
+                        "stage input exceeds the window byte limit".into(),
+                    ));
                 }
                 self.input.push(WindowRow {
                     document: document.to_vec(),
@@ -101,7 +105,9 @@ impl WindowExec {
             let result = if rows.is_empty() {
                 rows
             } else {
-                (self.spec.finish)(rows)?
+                let mut stage_ctx = StageContext::new();
+                stage_ctx.bind_execution(ctx, None);
+                (self.spec.finish)(rows, &mut stage_ctx)?
             };
             self.output = Some(result.into_iter());
         }
@@ -139,13 +145,13 @@ fn empty_result(code: MongoExtensionGetNextResultCode) -> MongoExtensionGetNextR
 struct Container(MongoExtensionByteContainer);
 
 impl Container {
-    unsafe fn bytes(&self) -> Result<&[u8], String> {
+    unsafe fn bytes(&self) -> ExtensionResult<&[u8]> {
         let view = match self.0.type_ {
             MongoExtensionByteContainerType::kByteView => self.0.bytes.view,
             MongoExtensionByteContainerType::kByteBuf => {
                 let buf = self.0.bytes.buf;
                 if buf.is_null() {
-                    return Err("null upstream buffer".into());
+                    return Err(ExtensionError::Runtime("null upstream buffer".into()));
                 }
                 ((*(*buf).vtable).get_view)(buf)
             }
@@ -154,7 +160,7 @@ impl Container {
             return Ok(&[]);
         }
         if view.data.is_null() || view.len > isize::MAX as u64 {
-            return Err("invalid upstream byte view".into());
+            return Err(ExtensionError::Runtime("invalid upstream byte view".into()));
         }
         Ok(std::slice::from_raw_parts(view.data, view.len as usize))
     }

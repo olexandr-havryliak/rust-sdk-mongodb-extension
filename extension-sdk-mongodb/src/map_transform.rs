@@ -812,7 +812,7 @@ unsafe extern "C" fn exec_get_next(
             Some(Ok(st)) => st,
             Some(Err(e)) => {
                 window.stop();
-                status::new_error_status(-1, e)
+                e.into_raw_status()
             }
             None => {
                 window.stop();
@@ -1345,13 +1345,100 @@ mod tests {
     unsafe fn window_pull(
         exec: *mut MongoExtensionExecAggStage,
     ) -> (i32, MongoExtensionGetNextResultCode, Option<Document>) {
+        window_pull_with_ctx(exec, std::ptr::null_mut())
+    }
+
+    unsafe fn window_pull_with_ctx(
+        exec: *mut MongoExtensionExecAggStage,
+        ctx: *mut MongoExtensionQueryExecutionContext,
+    ) -> (i32, MongoExtensionGetNextResultCode, Option<Document>) {
         let mut res = std::mem::MaybeUninit::uninit();
-        let st = exec_get_next(exec, std::ptr::null_mut(), res.as_mut_ptr());
+        let st = exec_get_next(exec, ctx, res.as_mut_ptr());
         let code = ((*(*st).vtable).get_code)(st);
         ((*(*st).vtable).destroy)(st);
         let res = res.assume_init();
         take_container(&res.result_metadata);
         (code, res.code, take_container(&res.result_document))
+    }
+
+    #[test]
+    fn window_finish_receives_bound_stage_context_and_propagates_host_error_code() {
+        use crate::sys::{MongoExtensionQueryExecutionContextVTable, MongoExtensionStatus};
+        const INTERRUPTED: i32 = 11601;
+        const DEADLINE_MS: i64 = 123_456_789;
+
+        unsafe extern "C" fn killed(
+            _: *const MongoExtensionQueryExecutionContext,
+            query_status: *mut MongoExtensionStatus,
+        ) -> *mut MongoExtensionStatus {
+            let vt = (*query_status).vtable;
+            ((*vt).set_code)(query_status, INTERRUPTED);
+            let reason = b"operation was interrupted";
+            let ret = ((*vt).set_reason)(
+                query_status,
+                MongoExtensionByteView {
+                    data: reason.as_ptr(),
+                    len: reason.len() as u64,
+                },
+            );
+            ((*(*ret).vtable).destroy)(ret);
+            status::status_ok()
+        }
+
+        unsafe extern "C" fn no_metrics(
+            _: *const MongoExtensionQueryExecutionContext,
+            _: *mut MongoExtensionExecAggStage,
+            _: *mut *mut MongoExtensionOperationMetrics,
+        ) -> *mut MongoExtensionStatus {
+            status::status_ok()
+        }
+
+        unsafe extern "C" fn fixed_deadline(
+            _: *const MongoExtensionQueryExecutionContext,
+            out: *mut i64,
+        ) -> *mut MongoExtensionStatus {
+            *out = DEADLINE_MS;
+            status::status_ok()
+        }
+
+        let vtable = MongoExtensionQueryExecutionContextVTable {
+            check_for_interrupt: killed,
+            get_metrics: no_metrics,
+            get_deadline_timestamp_ms: fixed_deadline,
+        };
+        let mut query_ctx = MongoExtensionQueryExecutionContext { vtable: &vtable };
+        let mut upstream = FakeUpstream {
+            base: MongoExtensionExecAggStage {
+                vtable: &UPSTREAM_VTABLE,
+            },
+            row: Some(bson::to_vec(&doc! {"i": 1}).unwrap()),
+            events: [
+                MongoExtensionGetNextResultCode::kAdvanced,
+                MongoExtensionGetNextResultCode::kEOF,
+            ]
+            .into_iter()
+            .collect(),
+            meta: Meta::Owned,
+            meta_bytes: bson::to_vec(&meta_doc()).unwrap(),
+            doc_frees: Arc::default(),
+            meta_frees: Arc::default(),
+        };
+        let mut exec = exec_alloc(Vec::new());
+        exec.source = std::ptr::addr_of_mut!(upstream).cast();
+        exec.window = Some(WindowExec::new(WindowSpec {
+            limit: 10,
+            max_bytes: 1024,
+            finish: Box::new(|rows, ctx| {
+                assert_eq!(ctx.deadline_timestamp_ms()?, Some(DEADLINE_MS));
+                ctx.check_interrupt()?;
+                Ok(rows)
+            }),
+        }));
+        let ptr = std::ptr::addr_of_mut!(exec).cast();
+        let (code, _, _) = unsafe { window_pull_with_ctx(ptr, &mut query_ctx) };
+        assert_eq!(code, INTERRUPTED);
+        assert_eq!(upstream.doc_frees.load(Ordering::SeqCst), 1);
+        assert_eq!(upstream.meta_frees.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -1373,7 +1460,7 @@ mod tests {
         exec.window = Some(WindowExec::new(WindowSpec {
             limit: 10,
             max_bytes: 1024,
-            finish: Box::new(Ok),
+            finish: Box::new(|rows, _| Ok(rows)),
         }));
         let ptr = std::ptr::addr_of_mut!(exec).cast();
         unsafe {
@@ -1403,7 +1490,7 @@ mod tests {
             exec.window = Some(WindowExec::new(WindowSpec {
                 limit: 1,
                 max_bytes,
-                finish: Box::new(move |rows| {
+                finish: Box::new(move |rows, _| {
                     assert!(!should_panic, "panic inside user callback");
                     Ok(rows)
                 }),
@@ -1439,7 +1526,7 @@ mod tests {
         exec.window = Some(WindowExec::new(WindowSpec {
             limit: 2,
             max_bytes: 1024,
-            finish: Box::new(Ok),
+            finish: Box::new(|rows, _| Ok(rows)),
         }));
         exec.source = std::ptr::addr_of_mut!(upstream).cast();
         unsafe {

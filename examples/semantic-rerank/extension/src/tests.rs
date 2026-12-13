@@ -187,6 +187,13 @@ fn invalid_explicit_values_fail_even_with_valid_env() {
             "{yaml}"
         );
     }
+    let err = Config::load(b"timeoutMs: super-secret-value", example_env)
+        .err()
+        .expect("expected parse failure");
+    assert!(
+        !err.contains("super-secret-value"),
+        "YAML parse error must not include user-supplied values: {err}"
+    );
 }
 
 #[test]
@@ -197,4 +204,179 @@ fn key_file_precedes_env_and_strips_line_ending() {
     let yaml = format!("apiKeyFile: {}", file.path().display());
     let config = Config::load(yaml.as_bytes(), example_env).unwrap();
     assert_eq!(config.token.as_deref(), Some("file-token"));
+}
+
+#[test]
+fn request_timeout_caps_configured_timeout_to_remaining_deadline() {
+    let max = Duration::from_secs(10);
+    assert_eq!(request_timeout(None, 1_000, max).unwrap(), max);
+    assert_eq!(request_timeout(Some(i64::MAX), 1_000, max).unwrap(), max);
+    assert_eq!(request_timeout(Some(20_000), 1_000, max).unwrap(), max);
+    assert_eq!(
+        request_timeout(Some(1_250), 1_000, max).unwrap(),
+        Duration::from_millis(250)
+    );
+    assert!(request_timeout(Some(1_000), 1_000, max).is_err());
+    assert!(request_timeout(Some(999), 1_000, max).is_err());
+}
+
+struct FakeQueryControl {
+    deadline_ms: Option<i64>,
+    killed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl QueryControl for FakeQueryControl {
+    fn check_interrupt(&mut self) -> ExtensionResult<()> {
+        if self.killed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(ExtensionError::HostError {
+                code: 11601,
+                reason: "operation was interrupted".into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn deadline_timestamp_ms(&mut self) -> ExtensionResult<Option<i64>> {
+        Ok(self.deadline_ms)
+    }
+}
+
+fn sample_rows() -> Vec<WindowRow> {
+    [doc! {"_id": 1, "title": "x"}, doc! {"_id": 2, "title": "y"}]
+        .into_iter()
+        .map(|d| WindowRow {
+            document: bson::to_vec(&d).unwrap(),
+            metadata: Vec::new(),
+        })
+        .collect()
+}
+
+fn sample_args() -> Args {
+    Args::parse(doc! {
+        "query": {"text": "q"},
+        "path": "title",
+        "numDocsToRerank": 2
+    })
+    .unwrap()
+}
+
+fn config_for(endpoint: String, timeout: Duration) -> Config {
+    Config {
+        endpoint,
+        timeout,
+        model: None,
+        token: Some("demo-token".into()),
+    }
+}
+
+#[test]
+fn rerank_aborts_before_request_when_already_interrupted() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/rerank", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+
+    let mut ctx = FakeQueryControl {
+        deadline_ms: None,
+        killed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    };
+    let err = sample_args()
+        .rerank(
+            sample_rows(),
+            &config_for(endpoint, Duration::from_secs(5)),
+            &mut ctx,
+        )
+        .err()
+        .expect("expected interrupt error");
+    assert_eq!(
+        err,
+        ExtensionError::HostError {
+            code: 11601,
+            reason: "operation was interrupted".into(),
+        }
+    );
+    assert!(
+        matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "interrupted rerank must not contact the HTTP service"
+    );
+}
+
+#[test]
+fn rerank_discards_results_when_interrupted_during_request() {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/rerank", listener.local_addr().unwrap());
+    let killed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = std::sync::Arc::clone(&killed);
+    let worker = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(&socket);
+        let mut len = 0usize;
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_lowercase().strip_prefix("content-length: ") {
+                len = value.trim().parse().unwrap();
+            }
+        }
+        reader.read_exact(&mut vec![0; len]).unwrap();
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        let reply = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"results\":[{\"index\":0,\"score\":1},{\"index\":1,\"score\":2}]}";
+        let _ = socket.write_all(reply.as_bytes());
+    });
+
+    let mut ctx = FakeQueryControl {
+        deadline_ms: None,
+        killed,
+    };
+    let err = sample_args()
+        .rerank(
+            sample_rows(),
+            &config_for(endpoint, Duration::from_secs(5)),
+            &mut ctx,
+        )
+        .err()
+        .expect("expected post-request interrupt error");
+    worker.join().unwrap();
+    assert_eq!(
+        err,
+        ExtensionError::HostError {
+            code: 11601,
+            reason: "operation was interrupted".into(),
+        }
+    );
+}
+
+#[test]
+fn rerank_caps_http_timeout_by_query_deadline() {
+    let (url, worker) = serve_once(
+        "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"results\":[{\"index\":0,\"score\":1},{\"index\":1,\"score\":2}]}",
+        Duration::from_millis(800),
+    );
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let mut ctx = FakeQueryControl {
+        deadline_ms: Some(now_ms + 150),
+        killed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    let started = std::time::Instant::now();
+    let result = sample_args().rerank(
+        sample_rows(),
+        &config_for(url, Duration::from_secs(10)),
+        &mut ctx,
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        result.is_err(),
+        "expected request to time out before server replied"
+    );
+    assert!(
+        elapsed < Duration::from_millis(750),
+        "request should respect the 150ms deadline rather than the 10s configured timeout (took {elapsed:?})"
+    );
+    worker.join().unwrap();
 }

@@ -8,8 +8,12 @@ static CONFIG: OnceLock<Config> = OnceLock::new();
 
 use bson::{Bson, Document};
 use extension_sdk_mongodb::window::{WindowRow, WindowSpec};
+use extension_sdk_mongodb::{ExtensionError, ExtensionResult, StageContext};
 use serde::{Deserialize, Serialize};
-use std::{io::Read, time::Duration};
+use std::{
+    io::Read,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 const WINDOW_BYTES: usize = 16 * 1024 * 1024;
 const REQUEST_BYTES: usize = 8 * 1024 * 1024;
@@ -93,32 +97,45 @@ impl Args {
         Ok(text)
     }
 
-    fn rerank(&self, rows: Vec<WindowRow>, config: &Config) -> Result<Vec<WindowRow>, String> {
+    fn rerank(
+        &self,
+        rows: Vec<WindowRow>,
+        config: &Config,
+        ctx: &mut impl QueryControl,
+    ) -> ExtensionResult<Vec<WindowRow>> {
+        ctx.check_interrupt()?;
         let mut documents = Vec::with_capacity(rows.len());
         let mut bytes = self.query.text.len();
         for row in &rows {
-            let document =
-                Document::from_reader(row.document.as_slice()).map_err(|e| e.to_string())?;
+            let document = Document::from_reader(row.document.as_slice())
+                .map_err(|e| ExtensionError::Runtime(e.to_string()))?;
             if let Some(field) = &self.score_field {
                 if document.contains_key(field) {
-                    return Err(format!("scoreField already exists: {field}"));
+                    return Err(ExtensionError::Runtime(format!(
+                        "scoreField already exists: {field}"
+                    )));
                 }
             }
-            let text = self.text(&document)?;
+            let text = self.text(&document).map_err(ExtensionError::Runtime)?;
             bytes += text.len();
             if bytes > REQUEST_BYTES {
-                return Err("rerank request exceeds byte limit".into());
+                return Err(ExtensionError::Runtime(
+                    "rerank request exceeds byte limit".into(),
+                ));
             }
             documents.push(text);
         }
+        let timeout = next_attempt_timeout(ctx, config.timeout)?;
         let scores = request_scores(
             &config.endpoint,
-            config.timeout,
+            timeout,
             &self.query.text,
             &documents,
             config.model.as_deref(),
             config.token.as_deref(),
-        )?;
+        );
+        ctx.check_interrupt()?;
+        let scores = scores.map_err(ExtensionError::Runtime)?;
         let mut ranked: Vec<_> = rows.into_iter().zip(scores).collect();
         ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).expect("validated finite scores"));
         ranked
@@ -126,14 +143,57 @@ impl Args {
             .map(|(mut row, score)| {
                 if let Some(field) = &self.score_field {
                     let mut doc = Document::from_reader(row.document.as_slice())
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| ExtensionError::Runtime(e.to_string()))?;
                     doc.insert(field, score);
-                    row.document = bson::to_vec(&doc).map_err(|e| e.to_string())?;
+                    row.document =
+                        bson::to_vec(&doc).map_err(|e| ExtensionError::Runtime(e.to_string()))?;
                 }
                 Ok(row)
             })
             .collect()
     }
+}
+
+/// HTTP timeout for one rerank attempt: `max`, shortened to the time left before the query
+/// deadline (`i64::MAX` means no deadline).
+fn request_timeout(
+    deadline_ms: Option<i64>,
+    now_ms: i64,
+    max: Duration,
+) -> ExtensionResult<Duration> {
+    let Some(deadline) = deadline_ms.filter(|d| *d != i64::MAX) else {
+        return Ok(max);
+    };
+    let remaining = deadline.saturating_sub(now_ms);
+    if remaining <= 0 {
+        return Err(ExtensionError::Runtime(
+            "query deadline exceeded before rerank request".into(),
+        ));
+    }
+    Ok(max.min(Duration::from_millis(remaining as u64)))
+}
+
+trait QueryControl {
+    fn check_interrupt(&mut self) -> ExtensionResult<()>;
+    fn deadline_timestamp_ms(&mut self) -> ExtensionResult<Option<i64>>;
+}
+
+impl QueryControl for StageContext {
+    fn check_interrupt(&mut self) -> ExtensionResult<()> {
+        StageContext::check_interrupt(self)
+    }
+
+    fn deadline_timestamp_ms(&mut self) -> ExtensionResult<Option<i64>> {
+        StageContext::deadline_timestamp_ms(self)
+    }
+}
+
+fn next_attempt_timeout(ctx: &mut impl QueryControl, max: Duration) -> ExtensionResult<Duration> {
+    ctx.check_interrupt()?;
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
+    request_timeout(ctx.deadline_timestamp_ms()?, now_ms, max)
 }
 
 #[derive(Serialize)]
@@ -218,7 +278,7 @@ fn window(doc: Document) -> Result<WindowSpec, String> {
     Ok(WindowSpec {
         limit: args.num_docs_to_rerank,
         max_bytes: WINDOW_BYTES,
-        finish: Box::new(move |rows| args.rerank(rows, config)),
+        finish: Box::new(move |rows, ctx| args.rerank(rows, config, ctx)),
     })
 }
 

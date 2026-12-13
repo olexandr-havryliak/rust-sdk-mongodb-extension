@@ -12,7 +12,7 @@ bson = "2.15"
 extension-sdk-mongodb = { path = "../../../extension-sdk-mongodb" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yaml_ng = "0.10"
+serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
 url = "2"
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
 
