@@ -5,7 +5,9 @@ using the **Rust SDK for MongoDB Extensions**. Both replica-set and mongos
 extension libraries are built from this example, using the shared
 [OpenSearch core](../../opensearch-extension-core/README.md) with HTTPS and AWS SigV4 transport.
 
-## Local HOWTO
+Start here to exercise OpenSearch retrieval locally with Floci. To provision a real domain, follow the [Terraform guide](terraform/README.md).
+
+## Local setup
 
 Run commands from the repository root. Only Docker and Docker Compose are
 required; MongoDB clients, Rust, Python and models run in containers. The first

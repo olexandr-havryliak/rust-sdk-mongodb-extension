@@ -1,0 +1,30 @@
+services:
+  mongo:
+    command:
+      - mongod
+      - --bind_ip_all
+      - --replSet
+      - rs
+      - --extensionsConfigPath
+      - /etc/mongo/extensions
+      - --loadExtensions
+      - semanticrerank
+      - --setParameter
+      - featureFlagExtensionsAPI=true
+      - --setParameter
+      - featureFlagExtensionsApiSignatureValidation=false
+      - --setParameter
+      - useGrpcForSearch=true
+      - --setParameter
+      - mongotHost=mongot:27028
+      - --setParameter
+      - searchIndexManagementHostAndPort=mongot:27028
+      - --setParameter
+      - skipAuthenticationToSearchIndexManagementServer=true
+      - --setParameter
+      - searchTLSMode=disabled
+  mongot:
+    build: ./search
+    image: semantic-rerank-mongot:local
+    tmpfs:
+      - /data/mongot:size=256m

@@ -16,12 +16,14 @@
       }
     },
     "config": {
-      "image": "${MONGO_IMAGE:-mongodb/mongodb-community-server:9.0-ubi9}",
+      "image": "${MONGO_IMAGE:-percona/percona-server-mongodb:9.0}",
       "entrypoint": [
         "mongod"
       ],
       "command": [
         "--configsvr",
+        "--dbpath",
+        "/data/db",
         "--replSet",
         "csrs",
         "--port",
@@ -49,7 +51,7 @@
       }
     },
     "shard0": {
-      "image": "${MONGO_IMAGE:-mongodb/mongodb-community-server:9.0-ubi9}",
+      "image": "${MONGO_IMAGE:-percona/percona-server-mongodb:9.0}",
       "entrypoint": [
         "mongod"
       ],
@@ -81,7 +83,7 @@
       }
     },
     "shard1": {
-      "image": "${MONGO_IMAGE:-mongodb/mongodb-community-server:9.0-ubi9}",
+      "image": "${MONGO_IMAGE:-percona/percona-server-mongodb:9.0}",
       "entrypoint": [
         "mongod"
       ],
@@ -118,7 +120,7 @@
         "dockerfile": "examples/aws-opensearch/Dockerfile.mongo",
         "target": "mongos",
         "args": {
-          "MONGO_IMAGE": "${MONGO_IMAGE:-mongodb/mongodb-community-server:9.0-ubi9}"
+          "MONGO_IMAGE": "${MONGO_IMAGE:-percona/percona-server-mongodb:9.0}"
         }
       },
       "command": [

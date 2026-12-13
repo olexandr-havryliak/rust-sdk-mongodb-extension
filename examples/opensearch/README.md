@@ -1,6 +1,8 @@
 # OpenSearch-backed MongoDB Vector Search Demo
 
-## HOWTO
+The replica-set extension retrieves candidate documents through `$vectorSearch`. Kafka Connect keeps the OpenSearch index in sync as MongoDB documents change.
+
+## Run the demo
 
 Run commands from the repository root. Only Docker is required; MongoDB clients,
 connectors, ML inference, and tests all run in containers.

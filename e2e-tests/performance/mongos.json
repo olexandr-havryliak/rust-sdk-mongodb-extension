@@ -1,12 +1,14 @@
 {
   "services": {
     "config": {
-      "image": "${MONGO_IMAGE:-mongodb/mongodb-community-server:9.0-ubi9}",
+      "image": "${MONGO_IMAGE:-percona/percona-server-mongodb:9.0}",
       "entrypoint": [
         "mongod"
       ],
       "command": [
         "--configsvr",
+        "--dbpath",
+        "/data/db",
         "--port",
         "27017",
         "--replSet",
@@ -27,7 +29,7 @@
       ]
     },
     "shard0": {
-      "image": "${MONGO_IMAGE:-mongodb/mongodb-community-server:9.0-ubi9}",
+      "image": "${MONGO_IMAGE:-percona/percona-server-mongodb:9.0}",
       "entrypoint": [
         "mongod"
       ],
@@ -53,7 +55,7 @@
       ]
     },
     "shard1": {
-      "image": "${MONGO_IMAGE:-mongodb/mongodb-community-server:9.0-ubi9}",
+      "image": "${MONGO_IMAGE:-percona/percona-server-mongodb:9.0}",
       "entrypoint": [
         "mongod"
       ],
@@ -85,7 +87,7 @@
         "dockerfile": "e2e-tests/performance/Dockerfile",
         "target": "mongos",
         "args": {
-          "MONGO_IMAGE": "${MONGO_IMAGE:-mongodb/mongodb-community-server:9.0-ubi9}"
+          "MONGO_IMAGE": "${MONGO_IMAGE:-percona/percona-server-mongodb:9.0}"
         }
       },
       "cpus": 2,
@@ -114,7 +116,7 @@
         "dockerfile": "e2e-tests/performance/Dockerfile",
         "target": "driver",
         "args": {
-          "MONGO_IMAGE": "${MONGO_IMAGE:-mongodb/mongodb-community-server:9.0-ubi9}"
+          "MONGO_IMAGE": "${MONGO_IMAGE:-percona/percona-server-mongodb:9.0}"
         }
       },
       "cpus": 2,

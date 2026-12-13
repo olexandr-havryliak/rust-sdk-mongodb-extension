@@ -17,7 +17,7 @@ jobs:
 
       - name: Rust unit tests (Docker; no host toolchain)
         run: |
-          bash .github/testing/sdk.sh
+          bash e2e-tests/run-sdk-tests-docker.sh
 
   docker-e2e:
     runs-on: ubuntu-latest
@@ -30,3 +30,12 @@ jobs:
           ITERATIONS: "1500"
         run: |
           bash .github/testing/e2e.sh
+
+  semantic-rerank:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Semantic rerank service tests, MongoDB e2e, and search demo
+        run: |
+          bash .github/testing/semantic-rerank.sh

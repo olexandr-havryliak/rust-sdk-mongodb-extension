@@ -15,7 +15,7 @@ case "$topology" in
     'Optional: LOAD_CONCURRENCY=1,4,16,64 LOAD_REQUESTS=8 LOAD_TARGET_RPS=0 LOAD_SOAK_SECONDS=0'; exit 0 ;;
   *) echo "Unknown topology: $topology" >&2; exit 2 ;;
 esac
-export MONGO_IMAGE="${MONGO_IMAGE:-mongodb/mongodb-community-server:9.0-ubi9}"
+export MONGO_IMAGE="${MONGO_IMAGE:-percona/percona-server-mongodb:9.0}"
 export LOAD_TOPOLOGY=$topology
 report="$ROOT/reports/performance/load/$topology"
 COMPOSE=(docker compose -f "e2e-tests/performance/$topology.json" --project-name sdk-performance-load)

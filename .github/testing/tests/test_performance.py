@@ -115,6 +115,21 @@ esac
             self.assertEqual(command[command.index("--port") + 1], "27017")
         self.assertIn("--loadExtensions", config["services"]["mongos"]["command"])
 
+    def test_sharded_config_servers_use_existing_data_db_path(self):
+        import yaml
+
+        for rel in (
+            "e2e-tests/performance/mongos.json",
+            "e2e-tests/router-lookup/docker-compose.yml",
+            "examples/opensearch-mongos/docker-compose.yml",
+            "examples/aws-opensearch/mongos.yml",
+        ):
+            compose = yaml.safe_load((ROOT / rel).read_text())
+            command = compose["services"]["config"]["command"]
+            self.assertIn("--configsvr", command, rel)
+            self.assertIn("--dbpath", command, rel)
+            self.assertEqual(command[command.index("--dbpath") + 1], "/data/db", rel)
+
     def test_launchers_cleanup_and_have_no_latency_gate(self):
         script = (ROOT / ".github/testing/load.sh").read_text()
         self.assertIn("trap cleanup EXIT", script)

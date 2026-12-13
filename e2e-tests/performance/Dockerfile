@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-ARG MONGO_IMAGE=mongodb/mongodb-community-server:9.0-ubi9
+ARG MONGO_IMAGE=percona/percona-server-mongodb:9.0
 FROM rust:1.98.1-trixie AS builder
 ENV CARGO_BUILD_JOBS=2
 WORKDIR /build
@@ -24,10 +24,10 @@ RUN cargo build --locked --release -p sdk_performance_fixture --no-default-featu
 FROM ${MONGO_IMAGE} AS mongo-base
 USER root
 RUN mkdir -p /data/db /data/configdb /etc/mongo/extensions /usr/local/lib/mongo-extensions \
-    && chown -R 999:999 /data/db /data/configdb
+    && chown -R mongodb /data/db /data/configdb
 RUN printf 'sharedLibraryPath: /usr/local/lib/mongo-extensions/source.so\n' > /etc/mongo/extensions/perf_source.conf \
     && printf 'sharedLibraryPath: /usr/local/lib/mongo-extensions/transform.so\n' > /etc/mongo/extensions/perf_transform.conf
-USER 999
+USER mongodb
 
 FROM mongo-base AS replica-set
 COPY --from=builder /source.so /usr/local/lib/mongo-extensions/source.so

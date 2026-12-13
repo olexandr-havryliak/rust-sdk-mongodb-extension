@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-ARG MONGO_IMAGE=mongodb/mongodb-community-server:9.0-ubi9
+ARG MONGO_IMAGE=percona/percona-server-mongodb:9.0
 FROM rust:bookworm AS builder
 WORKDIR /build
 COPY Cargo.lock ./
@@ -21,5 +21,5 @@ RUN printf '%s\n' 'sharedLibraryPath: /usr/local/lib/mongo-extensions/librouter_
     > /etc/mongo/extensions/router_lookup.conf \
     && chmod 644 /etc/mongo/extensions/router_lookup.conf \
     && chmod 755 /usr/local/lib/mongo-extensions/librouter_lookup_extension.so
-USER 999
+USER mongodb
 ENTRYPOINT ["mongos"]

@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-ARG MONGO_IMAGE=mongodb/mongodb-community-server:9.0-ubi9
+ARG MONGO_IMAGE=percona/percona-server-mongodb:9.0
 FROM rust:bookworm AS builder
 ENV CARGO_BUILD_JOBS=2
 WORKDIR /build
@@ -22,12 +22,12 @@ FROM ${MONGO_IMAGE} AS base
 USER root
 RUN mkdir -p /etc/mongo/extensions /usr/local/lib/mongo-extensions
 RUN mkdir -p /data/db /data/configdb \
-    && chown -R 999:999 /data/db /data/configdb
+    && chown -R mongodb /data/db /data/configdb
 FROM base AS replica-set
 COPY --from=builder /build/target/release/libaws_opensearch_extension.so /usr/local/lib/mongo-extensions/
-USER 999
+USER mongodb
 CMD ["mongod"]
 FROM base AS mongos
 COPY --from=builder /build/target/release/libaws_opensearch_mongos_extension.so /usr/local/lib/mongo-extensions/
-USER 999
+USER mongodb
 ENTRYPOINT ["mongos"]

@@ -1,7 +1,7 @@
 # OpenSearch Extension Core
 
 Shared OpenSearch implementation for the **Rust SDK for MongoDB Extensions**.
-This crate is outside `examples/`: no example owns or imports another example.
+The [replica-set](../examples/opensearch/README.md), [mongos](../examples/opensearch-mongos/README.md), and [AWS](../examples/aws-opensearch/README.md) extensions share this crate for query handling and transport.
 
 - `src/lib.rs`: query parsing, configuration, neural queries, response decoding
   and replica-set ID lookup expansion.

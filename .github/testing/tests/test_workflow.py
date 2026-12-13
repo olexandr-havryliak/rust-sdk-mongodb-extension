@@ -12,7 +12,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
 CHECKS = ("fmt", "clippy", "tests", "audit", "abi", "asan")
-ALL_CHECKS = (*CHECKS, "sdk", "e2e", "bench", "load", "miri")
+ALL_CHECKS = (*CHECKS, "sdk", "e2e", "semantic-rerank", "bench", "load", "miri")
 
 
 def load(path):
@@ -60,7 +60,6 @@ class WorkflowTests(unittest.TestCase):
                 action = job["steps"][1]
                 self.assertEqual(action["uses"], "./.github/actions/run-check")
                 self.assertEqual(action["with"]["check"], check)
-                self.assertIn(f'run-docker.sh" {check}', (ROOT / f".github/testing/{check}.sh").read_text())
 
     def test_markdown_only_changes_skip_all_workflows_except_doc_contracts(self):
         for path in (ROOT / ".github/workflows").glob("*.yml"):
@@ -75,6 +74,7 @@ class WorkflowTests(unittest.TestCase):
     def test_ready_junit_publisher_is_read_only_and_runs_after_failure(self):
         action = load(ROOT / ".github/actions/run-check/action.yml")
         steps = {step["id"]: step for step in action["runs"]["steps"]}
+        self.assertIn('run-docker.sh "$CHECK"', steps["check"]["run"])
         publisher = steps["junit"]
         self.assertEqual(publisher["uses"], "EnricoMi/publish-unit-test-result-action@v2")
         self.assertIn("!cancelled()", publisher["if"])
@@ -105,6 +105,7 @@ class WorkflowTests(unittest.TestCase):
         testing = (ROOT / "TESTING.md").read_text()
         self.assertIn("bash ./run-workflows-local.sh", testing)
         self.assertIn("run-sdk-tests-docker.sh", testing)
+        self.assertIn(".github/testing/semantic-rerank.sh", testing)
 
     def test_legacy_checks_also_bound_container_resources(self):
         for script in ("run-sdk-tests-docker.sh", "run-miri-docker.sh"):
@@ -131,11 +132,20 @@ class LocalWorkflowTests(unittest.TestCase):
             (scripts / "build-image.sh").write_text(
                 'printf "build\\n" >> "$CALLS"\n'
                 'if [[ "$BUILD_FAILURE" == 1 ]]; then exit 19; fi\n')
-            for check in ALL_CHECKS:
-                (scripts / f"{check}.sh").write_text(
-                    f'printf "{check}\\n" >> "$CALLS"\n'
+            e2e = directory / "e2e-tests"
+            e2e.mkdir()
+            commands = {
+                scripts / "run-docker.sh": '"$1"',
+                e2e / "run-sdk-tests-docker.sh": "sdk",
+                e2e / "run-miri-docker.sh": "miri",
+                **{scripts / f"{name}.sh": name for name in ("e2e", "semantic-rerank", "bench", "load")},
+            }
+            for path, argument in commands.items():
+                path.write_text(
+                    f'check={argument}\n'
+                    'echo "$check" >> "$CALLS"\n'
                     '[[ "$TESTING_BUILD_IMAGE" == 0 ]] || exit 23\n'
-                    f'if [[ "$FAIL_CHECK" == "{check}" ]]; then exit 7; fi\n')
+                    'if [[ "$FAIL_CHECK" == "$check" ]]; then exit 7; fi\n')
             env = dict(os.environ, PATH=str(directory) + ":" + os.environ["PATH"],
                        CALLS=str(log), FAIL_CHECK=failing or "none",
                        BUILD_FAILURE="1" if build_failure else "0", TESTING_BUILD_IMAGE="1")
@@ -161,13 +171,23 @@ class LocalWorkflowTests(unittest.TestCase):
 
     def test_legacy_workflows_share_local_wrappers(self):
         e2e = load(ROOT / ".github/workflows/e2e.yml")
-        self.assertIn(".github/testing/sdk.sh", e2e["jobs"]["sdk-tests"]["steps"][1]["run"])
+        self.assertIn("e2e-tests/run-sdk-tests-docker.sh", e2e["jobs"]["sdk-tests"]["steps"][1]["run"])
         self.assertIn(".github/testing/e2e.sh", e2e["jobs"]["docker-e2e"]["steps"][1]["run"])
+        self.assertIn(
+            ".github/testing/semantic-rerank.sh",
+            e2e["jobs"]["semantic-rerank"]["steps"][1]["run"],
+        )
         miri = load(ROOT / ".github/workflows/miri.yml")
-        self.assertIn(".github/testing/miri.sh", miri["jobs"]["miri-sdk"]["steps"][1]["run"])
+        self.assertIn("e2e-tests/run-miri-docker.sh", miri["jobs"]["miri-sdk"]["steps"][1]["run"])
         script = (ROOT / ".github/testing/e2e.sh").read_text()
         self.assertIn("trap cleanup EXIT", script)
         self.assertIn("down -v --remove-orphans", script)
+        rerank_script = (ROOT / ".github/testing/semantic-rerank.sh").read_text()
+        self.assertIn("trap cleanup EXIT", rerank_script)
+        self.assertIn("down -v --remove-orphans", rerank_script)
+        self.assertIn("service-tests", rerank_script)
+        self.assertIn("examples/semantic-rerank/run-e2e.sh", rerank_script)
+        self.assertIn("examples/semantic-rerank/run-demo.sh search", rerank_script)
 
 
 if __name__ == "__main__":

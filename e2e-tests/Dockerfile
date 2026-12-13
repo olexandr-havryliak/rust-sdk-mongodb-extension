@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
-# Default official MongoDB 9.0 community-server image. Override: docker compose build --build-arg MONGO_IMAGE=...
-ARG MONGO_IMAGE=mongodb/mongodb-community-server:9.0-ubi9
+# Default Percona Server for MongoDB 9.0 image. Override: docker compose build --build-arg MONGO_IMAGE=...
+ARG MONGO_IMAGE=percona/percona-server-mongodb:9.0
 
 # `bookworm` tracks stable Rust (new enough for current `bson`/`time` deps).
 FROM rust:bookworm AS builder
@@ -39,10 +39,8 @@ RUN { \
     } > /etc/mongo/extensions/opensearch.conf \
     && chmod 644 /etc/mongo/extensions/opensearch.conf \
     && chmod 755 /usr/local/lib/mongo-extensions/libopensearch_extension.so
-# Official image runs as `mongodb` (uid 999).
 RUN mkdir -p /data/db /data/configdb \
-    && chown -R mongodb:mongodb /etc/mongo/extensions /usr/local/lib/mongo-extensions /data/db /data/configdb 2>/dev/null || \
-    chown -R 999:999 /etc/mongo/extensions /usr/local/lib/mongo-extensions /data/db /data/configdb
-USER 999
+    && chown -R mongodb /etc/mongo/extensions /usr/local/lib/mongo-extensions /data/db /data/configdb
+USER mongodb
 EXPOSE 27017
 CMD ["mongod", "--bind_ip_all", "--wiredTigerCacheSizeGB", "0.25", "--setParameter", "featureFlagExtensionsAPI=true", "--setParameter", "featureFlagExtensionsApiSignatureValidation=false", "--extensionsConfigPath", "/etc/mongo/extensions", "--loadExtensions", "opensearch"]

@@ -32,6 +32,11 @@ external source.
 - Preserve existing user or agent changes. Do not revert unrelated files.
 - Keep changes scoped to the requested behavior and the surrounding ownership
   boundary.
+- Run project commands in Docker, including builds, tests, formatting, linting,
+  and verification. Use the same Docker or Compose command locally and in CI.
+- Prefer an existing Docker command with arguments or a Compose service override
+  for a variation of an existing task. Add a Bash script only when it provides
+  shared orchestration, such as startup, readiness checks, and cleanup.
 - Prefer repository patterns over new abstractions.
 - Use structured parsers and APIs for structured data when available.
 - Add comments only when they explain non-obvious behavior or invariants.
@@ -58,9 +63,6 @@ small tests over one broad test.
 
 ## Verification
 
-Do not assume a local Rust toolchain is installed. This project standardizes Rust
-verification in Docker.
-
 After meaningful Rust changes, run from the repository root:
 
 ```bash
@@ -77,9 +79,9 @@ Broader checks:
 - Miri / undefined behavior checks: `./e2e-tests/run-miri-docker.sh`
 - Additional compose flows: see `e2e-tests/README.md`
 
-For documentation-only changes, `git diff --check` is usually sufficient unless
-the documentation change affects commands, scripts, Dockerfiles, or expected
-runtime behavior.
+For documentation-only changes, running `git diff --check` in the project
+container is usually sufficient. When documentation changes commands, scripts,
+Dockerfiles, or expected runtime behavior, exercise the affected flow in Docker.
 
 ---
 
@@ -125,7 +127,7 @@ When updating the MongoDB Extensions ABI:
 
 ## Docker And MongoDB Images
 
-The repository currently targets the official MongoDB community-server image used
+The repository currently targets the Percona Server for MongoDB 9.0 image used
 by the scripts and examples. Keep README files, Dockerfiles, compose files, and
 shell scripts aligned when changing the MongoDB image or server flags.
 

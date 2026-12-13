@@ -20,4 +20,4 @@ jobs:
 
       - name: Miri on extension-sdk-mongodb (Docker)
         run: |
-          bash .github/testing/miri.sh
+          bash e2e-tests/run-miri-docker.sh
