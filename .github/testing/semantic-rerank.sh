@@ -9,4 +9,5 @@ cleanup() {
 trap cleanup EXIT
 docker compose -p "$service_tests_project" -f examples/semantic-rerank/docker-compose.yml run --build --rm service-tests
 bash examples/semantic-rerank/run-e2e.sh
+bash examples/semantic-rerank/run-demo.sh products
 bash examples/semantic-rerank/run-demo.sh search

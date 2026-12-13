@@ -187,6 +187,7 @@ class LocalWorkflowTests(unittest.TestCase):
         self.assertIn("down -v --remove-orphans", rerank_script)
         self.assertIn("service-tests", rerank_script)
         self.assertIn("examples/semantic-rerank/run-e2e.sh", rerank_script)
+        self.assertIn("examples/semantic-rerank/run-demo.sh products", rerank_script)
         self.assertIn("examples/semantic-rerank/run-demo.sh search", rerank_script)
 
 

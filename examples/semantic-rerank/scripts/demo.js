@@ -58,7 +58,16 @@ for (const [i, [name, query, relevant, competing]] of topics.entries()) {
     const title = label[j % label.length] + " " + name + " " + (j + 1);
     const body = search ? detail + " Scope: " + variant + "."
                         : detail + ". Available in the " + variant + " edition.";
-    docs.push({_id:i*count+j,title,category:name,details:{description:body}});
+    const tier = Math.floor(j / 5);
+    const price = j % 5 === 3 || j === target ? 45 + tier * 10 + (i % 3) * 5
+                                              : 115 + tier * 25 + (j % 5) * 15 + (i % 4) * 5;
+    docs.push({
+      _id:i*count+j,
+      title,
+      category:name,
+      ...(search ? {} : {price}),
+      details:{description:body},
+    });
   }
   cases.push({query,category:name,target:i*count+target});
 }
@@ -79,11 +88,14 @@ if (search) {
     sleep(1000);
   }
 }
-function show(test, paths, limit) {
+function show(test, paths, limit, maxPrice) {
+  const match = maxPrice === undefined
+    ? {category:test.category}
+    : {category:test.category, price:{$lte:maxPrice}};
   const upstream = search ? [
     {$search:{index:"demo",text:{query:test.category+" "+test.query,path:["title","details.description"]}}},
     {$set:{initialScore:{$meta:"searchScore"}}}, {$sort:{initialScore:-1,_id:1}}
-  ] : [{$match:{category:test.category}}, {$sort:{_id:1}}];
+  ] : [{$match:match}, {$sort:{_id:1}}];
   const baseline = coll.aggregate([...upstream,{$limit:limit}]).toArray();
   if (!baseline.length) throw Error("No candidates for " + test.query);
   const start = Date.now();
@@ -94,16 +106,46 @@ function show(test, paths, limit) {
   const elapsed = Date.now() - start;
   const check = require("node:assert/strict");
   if (search) ranked.forEach(doc => check.equal(doc.preservedScore, doc.initialScore));
+  if (maxPrice !== undefined) {
+    check.ok(baseline.length < 25, "expected price filter to narrow candidates");
+    ranked.forEach(doc => check.ok(doc.price <= maxPrice, "returned product exceeded maxPrice"));
+  }
   ranked.forEach((doc, i) => check.ok(i === 0 || ranked[i-1].relevance >= doc.relevance));
   const ids = rows => rows.map(d=>d._id).sort((a,b)=>a-b);
-  require("node:assert/strict").equal(JSON.stringify(ids(baseline)),JSON.stringify(ids(ranked)));
+  check.equal(JSON.stringify(ids(baseline)),JSON.stringify(ids(ranked)));
   const position = rows => rows.findIndex(d=>d._id === test.target)+1 || "outside window";
-  printjson({query:test.query,paths,candidates:baseline.length,elapsedMs:elapsed,
-    targetId:test.target,before:position(baseline),after:position(ranked),
-    firstFive: baseline.slice(0,5).map((row,i)=>({before:row.title,after:ranked[i].title,score:ranked[i].relevance}))});
+  const result = {
+    query:test.query,
+    paths,
+    ...(maxPrice !== undefined ? {maxPrice} : {}),
+    candidates:baseline.length,
+    elapsedMs:elapsed,
+    targetId:test.target,
+    before:position(baseline),
+    after:position(ranked),
+    firstFive: baseline.slice(0,5).map((row,i)=>({
+      before:row.title,
+      after:ranked[i].title,
+      ...(search ? {} : {price:ranked[i].price}),
+      score:ranked[i].relevance,
+    })),
+  };
+  printjson(result);
+  return result;
 }
 for (const test of cases) {
   if (!search) show(test,"title",25);
   show(test,["title","details.description"],search ? 50 : 25);
 }
-if (!search) show(cases[1],["title","details.description"],5);
+if (!search) {
+  const check = require("node:assert/strict");
+  const undersized = show(cases[1],["title","details.description"],5);
+  check.equal(undersized.after, "outside window");
+  const filteredLamp = show(cases[1],["title","details.description"],5,100);
+  check.equal(filteredLamp.before, 5);
+  check.ok(typeof filteredLamp.after === "number" && filteredLamp.after < filteredLamp.before);
+  const filteredGloves = show(cases[5],["title","details.description"],5,100);
+  check.equal(filteredGloves.before, 5);
+  check.equal(filteredGloves.after, 1);
+  show(cases[0],["title","details.description"],25,100);
+}

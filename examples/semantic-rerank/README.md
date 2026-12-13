@@ -4,7 +4,7 @@ This example for the Rust SDK for MongoDB Extensions reorders an upstream MongoD
 
 ## Start with ordinary aggregation
 
-From the repository root, run `./examples/semantic-rerank/run-demo.sh products`. The pipeline filters products by category, sorts them by ID, then scores their text against the query. Only mongod and the model service run. Compare the printed top five before and after reranking to see how the choice of fields affects relevance.
+From the repository root, run `./examples/semantic-rerank/run-demo.sh products`. The pipeline filters products by category (and, in the filtered runs, by a `price: { $lte: 100 }` ceiling), sorts them by ID, then scores their text against the query. Only mongod and the model service run. Compare the printed top five before and after reranking to see how field selection and pre-filtering by price affect relevance and the rerank window.
 
 The optional `search` demo starts mongot to supply candidates through MongoDB Search. Both demos run the rerank extension on mongod.
 
@@ -17,16 +17,16 @@ From the repository root:
 | `docker compose -f examples/semantic-rerank/docker-compose.yml run --build --rm service-tests` | Run service unit tests and a real-model loopback HTTP test in Docker with external networking disabled. |
 | `./e2e-tests/run-sdk-tests-docker.sh` | Run workspace Rust tests, including the bounded window executor and extension HTTP adapter. |
 | `./examples/semantic-rerank/run-e2e.sh` | Load the extension in MongoDB 9 and run mongosh assertions against the real CPU model. |
-| `./examples/semantic-rerank/run-demo.sh products` | Compare title-only scoring with title and description scoring on a 200-product fixture. |
+| `./examples/semantic-rerank/run-demo.sh products` | Compare title-only scoring, title+description scoring, and price-filtered reranking on a 200-product fixture. |
 | `./examples/semantic-rerank/run-demo.sh search` | Retrieve up to 50 candidates from a 120-article fixture with MongoDB Search and rerank them. |
 
-The demos print the original and final top five, the labeled target's rank, the paths used, window size and elapsed aggregation time. Each dataset has eight labeled English queries. The product demo also runs a deliberately undersized window. Both demos use synthetic fixtures generated deterministically by [demo.js](scripts/demo.js).
+The demos print the original and final top five, the labeled target's rank, the paths used, window size and elapsed aggregation time. Each dataset has eight labeled English queries. The product demo also contrasts an undersized unfiltered window against a `price: { $lte: 100 }` pre-filtered subset that narrows the candidates into the same window. Both demos use synthetic fixtures generated deterministically by [demo.js](scripts/demo.js).
 
 ## Stage contract
 
 ```javascript
 db.products.aggregate([
-  { $match: { category: "jacket" } },
+  { $match: { category: "jacket", price: { $lte: 100 } } },
   { $sort: { _id: 1 } },
   { $semanticRerank: {
     query: { text: "a waterproof shell for a warm summer hike" },
