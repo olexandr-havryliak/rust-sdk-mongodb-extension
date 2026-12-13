@@ -77,7 +77,7 @@ workflow wrapper; override with `ITERATIONS`.
 | ASan | SDK/sys/ABI/performance fixture tests and C/Rust FFI harness | Native nextest JUnit, harness JUnit and ASan diagnostics |
 | Standard SDK | `cargo test --workspace`, including doc tests | Console logs |
 | E2e/fuzz | MongoDB extension load and randomized aggregation driver | Console logs |
-| Semantic rerank | Rerank inference service tests, MongoDB `$semanticRerank` e2e, and full-text search demo | Console logs |
+| Semantic rerank | Rerank inference service tests, MongoDB `$semanticRerank` e2e, price-filtered products demo, and full-text search demo | Console logs |
 | Benchmarks | Criterion timing, Callgrind instructions, DHAT allocations | JSON/HTML/profiles; execution JUnit, no latency gate |
 | Load | Real MongoDB replica-set and mongos source/map workloads and interruption controls | JSON/CSV, resource samples and correctness JUnit |
 | Miri | SDK library and selected integration tests | Console logs |
