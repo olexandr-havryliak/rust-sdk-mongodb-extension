@@ -47,17 +47,17 @@ GitHub-only publication and artifact upload occur on GitHub, not locally.
 The same entrypoints are used locally and by workflows:
 
 ```bash
-bash .github/testing/fmt.sh
-bash .github/testing/clippy.sh
-bash .github/testing/tests.sh
-bash .github/testing/audit.sh
-bash .github/testing/abi.sh
-bash .github/testing/asan.sh
-bash .github/testing/sdk.sh
+bash .github/testing/run-docker.sh fmt
+bash .github/testing/run-docker.sh clippy
+bash .github/testing/run-docker.sh tests
+bash .github/testing/run-docker.sh audit
+bash .github/testing/run-docker.sh abi
+bash .github/testing/run-docker.sh asan
+bash e2e-tests/run-sdk-tests-docker.sh
 bash .github/testing/e2e.sh
 bash .github/testing/bench.sh
 bash .github/testing/load.sh
-bash .github/testing/miri.sh
+bash e2e-tests/run-miri-docker.sh
 ```
 
 Each of the first six commands builds/reuses the pinned image. Set
@@ -143,9 +143,9 @@ including failed runs; harness binaries are excluded. Actual hosted publication
 requires a pushed commit/PR and cannot be reproduced without GitHub's context.
 
 The existing [MongoDB e2e/fuzzer workflow](.github/workflows/e2e.yml) and
-[Miri workflow](.github/workflows/miri.yml) remain independent. Their entrypoints
-are also under `.github/testing`; domain fixtures and standalone scripts remain
-in `e2e-tests`.
+[Miri workflow](.github/workflows/miri.yml) remain independent. The smoke/fuzz job calls
+`.github/testing/e2e.sh`. The SDK and Miri jobs invoke their Docker scripts
+directly from `e2e-tests`.
 
 The independent benchmark and load workflows run short PR checks and longer
 scheduled/manual checks on shared runners. Numeric measurements are artifacts,
@@ -162,7 +162,7 @@ The standard Rust verification command remains:
 
 See [e2e-tests/README.md](e2e-tests/README.md) for server smoke tests, randomized
 aggregation fuzz, Miri, logs and manual debugging. The e2e image uses official
-`mongodb/mongodb-community-server:9.0-ubi9` with extension API flags.
+`percona/percona-server-mongodb:9.0` with extension API flags.
 Signature validation is disabled only for unsigned local test libraries,
 not as production guidance.
 

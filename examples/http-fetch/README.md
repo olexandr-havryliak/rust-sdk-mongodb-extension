@@ -41,7 +41,7 @@ Implementation: [`http-fetch-extension/`](http-fetch-extension/) (`cdylib`, **`u
 ## Requirements
 
 - Docker with Compose v2 (`docker compose`)
-- Network access to pull **`mongodb/mongodb-community-server:9.0-ubi9`** (or override), the Rust builder image, and **outbound HTTPS** from the container (the default demo fetches a public URL)
+- Network access to pull **`percona/percona-server-mongodb:9.0`** (or override), the Rust builder image, and **outbound HTTPS** from the container (the default demo fetches a public URL)
 
 ## Run (from repository root)
 
@@ -52,7 +52,7 @@ chmod +x examples/http-fetch/run-demo.sh
 
 **`mongod`** is published on host port **27021** when the stack is up.
 
-The container uses the official **`mongodb/mongodb-community-server:9.0-ubi9`** image, reads the extension manifest from **`/etc/mongo/extensions/httpfetch.conf`** via **`--extensionsConfigPath /etc/mongo/extensions`**, and loads the unsigned demo library with signature validation disabled for this local stack.
+The container uses the Percona Server for MongoDB image (`percona/percona-server-mongodb:9.0`), reads the extension manifest from **`/etc/mongo/extensions/httpfetch.conf`** via **`--extensionsConfigPath /etc/mongo/extensions`**, and loads the unsigned demo library with signature validation disabled for this local stack.
 
 ### Keep MongoDB running
 
@@ -67,7 +67,7 @@ Usage for **`run-demo.sh`**: **`./examples/http-fetch/run-demo.sh --help`**.
 ### Override the MongoDB image
 
 ```bash
-MONGO_IMAGE=mongodb/mongodb-community-server:9.0-ubi9 ./examples/http-fetch/run-demo.sh up
+MONGO_IMAGE=percona/percona-server-mongodb:9.0 ./examples/http-fetch/run-demo.sh up
 ```
 
 ## Manual Compose

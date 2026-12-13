@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # MongoDB 9.0 + $readLocalJsonl example. Build from repo root context.
-ARG MONGO_IMAGE=mongodb/mongodb-community-server:9.0-ubi9
+ARG MONGO_IMAGE=percona/percona-server-mongodb:9.0
 
 FROM rust:bookworm AS builder
 ENV CARGO_BUILD_JOBS=2
@@ -34,8 +34,7 @@ RUN { \
     && chmod 644 /etc/mongo/extensions/datafederation.conf \
     && chmod 755 /usr/local/lib/mongo-extensions/libdata_federation_extension.so
 RUN mkdir -p /data/db /data/configdb \
-    && chown -R mongodb:mongodb /etc/mongo/extensions /usr/local/lib/mongo-extensions /federation-data /data/db /data/configdb 2>/dev/null || \
-    chown -R 999:999 /etc/mongo/extensions /usr/local/lib/mongo-extensions /federation-data /data/db /data/configdb
-USER 999
+    && chown -R mongodb /etc/mongo/extensions /usr/local/lib/mongo-extensions /federation-data /data/db /data/configdb
+USER mongodb
 EXPOSE 27017
 CMD ["mongod", "--bind_ip_all", "--wiredTigerCacheSizeGB", "0.25", "--setParameter", "featureFlagExtensionsAPI=true", "--setParameter", "featureFlagExtensionsApiSignatureValidation=false", "--extensionsConfigPath", "/etc/mongo/extensions", "--loadExtensions", "datafederation"]

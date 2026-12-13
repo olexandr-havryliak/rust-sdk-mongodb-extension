@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-ARG MONGO_IMAGE=mongodb/mongodb-community-server:9.0-ubi9
+ARG MONGO_IMAGE=percona/percona-server-mongodb:9.0
 FROM rust:bookworm AS builder
 ENV CARGO_BUILD_JOBS=2
 WORKDIR /build
@@ -26,5 +26,5 @@ COPY --from=builder /build/target/release/libopensearch_mongos_extension.so /usr
 RUN printf 'sharedLibraryPath: /usr/local/lib/mongo-extensions/libopensearch_mongos_extension.so\nextensionOptions:\n  endpoints: http://opensearch:9200\n' > /etc/mongo/extensions/opensearch_mongos.conf \
     && chmod 644 /etc/mongo/extensions/opensearch_mongos.conf \
     && chmod 755 /usr/local/lib/mongo-extensions/libopensearch_mongos_extension.so
-USER 999
+USER mongodb
 ENTRYPOINT ["mongos"]

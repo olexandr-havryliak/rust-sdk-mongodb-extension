@@ -127,6 +127,7 @@ Until the host binds query execution for a given **`get_next`**, some of these c
 | **Generator output** | **`Next`** | **`Advanced { document, metadata }`** or **`Eof`**. |
 | **Planner BSON** | **`StageProperties`** (+ **`StreamType`**, **`StagePosition`**) | Override **`SourceStage::properties`** / **`TransformStage::properties`**; see **Planner static properties** below. |
 | **Stage plan (model)** | **`StagePlan`** + **`ExecutionModel`** in **[`stage_model`](extension-sdk-mongodb/src/stage_model.rs)** | Single snapshot: planner properties, streaming vs blocking execution, lifecycle; defaults match the export traits. |
+| **Bounded blocking transform** | **`export_window_stage!`** + **`WindowSpec`** | Buffers up to N input documents and their metadata, calls the batch handler once, then drains its output. A byte budget bounds input and a pause preserves the partial window. |
 | **Blocking (buffered) logic** | **`BlockingStage`** | **`consume`** per row, **`finish`** → **`Vec<Next>`**; **`properties()`** defaults to the blocking plan; not exported to **`mongod`** yet. |
 
 Typed arguments and errors also use **`ExtensionError`**, **`parse_args`**, and status helpers—see [`extension-sdk-mongodb/src/lib.rs`](extension-sdk-mongodb/src/lib.rs) and the modules under **`extension-sdk-mongodb/src/`**.

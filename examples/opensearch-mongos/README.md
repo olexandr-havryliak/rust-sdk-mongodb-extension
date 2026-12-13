@@ -1,7 +1,7 @@
 # OpenSearch Vector Search on mongos
 
 Separate sharded-cluster example for the **Rust SDK for MongoDB Extensions**.
-The extension is loaded **only on mongos**. The replica-set example in
+The router loads the extension and resolves OpenSearch results against the shards. For the single replica-set setup, see the [standalone guide](../opensearch/README.md).
 All configuration, scripts, datasets and Dockerfiles belong to this example.
 Only the SDK and [OpenSearch core](../../opensearch-extension-core/README.md) are shared.
 

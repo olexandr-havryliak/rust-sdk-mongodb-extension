@@ -1,6 +1,8 @@
 # Rust SDK for MongoDB Extensions
 
-## MongoDB extensions: a new idea
+Build aggregation stages in Rust and load them into MongoDB as shared libraries. The SDK handles the C ABI and exposes Rust APIs for parsing stage arguments, producing documents, and processing input from an aggregation pipeline.
+
+## MongoDB server extensions
 
 In 2025 MongoDB made it possible to load extensions into the server: separately
 built libraries that plug into MongoDB's query engine. An extension registers
@@ -42,33 +44,18 @@ default; in the main development branch, the future 9.1, it is on by default
 extensions here are unsigned, so the demos turn the check off explicitly and
 keep loading once it is on.
 
-## Main example: vector search without mongot
+## Example extensions
 
-Vector search finds documents by meaning rather than exact words. In MongoDB it
-relies on mongot, a separate search service. In these examples MongoDB keeps the
-documents, a separate vector database stores the vectors, and an extension adds
-the `$vectorSearch` step that connects them. The examples focus on two things:
+These two Docker demos can be run independently from the repository root.
 
-- **A production-grade search engine.** OpenSearch runs as a cluster with
-  replicated data and is offered as a managed service by cloud providers. The
-  extension is built for that setting: it accepts several OpenSearch addresses
-  and moves to the next one if one fails, limits how long each request may
-  take, and stops when MongoDB cancels the query.
-- **Any vector database.** Documents reach the vector database through Kafka.
-  Switching to another vector database, including one offered by a cloud
-  provider, needs two changes: the Kafka connector plugin that writes to it,
-  and the extension's query code. The AWS setup shows this with OpenSearch on
-  AWS.
+| What you want to do | How the extension works | Try it |
+| --- | --- | --- |
+| Retrieve documents by meaning | `$vectorSearch` queries an OpenSearch index populated from MongoDB through Kafka. | `./examples/opensearch/run-demo.sh test` · [OpenSearch guide and cleanup](examples/opensearch/README.md) |
+| Reorder existing results by relevance | `$semanticRerank` sends a query and selected text fields from a bounded set of candidates to a scoring service. The product demo takes its candidates from `$match` and `$sort` and runs the model locally on CPU. | `./examples/semantic-rerank/run-demo.sh products` · [Semantic rerank guide](examples/semantic-rerank/README.md) |
 
-| Setup | Guide |
-|-------|-------|
-| Single server | [examples/opensearch](examples/opensearch/README.md) |
-| Cluster | [examples/opensearch-mongos](examples/opensearch-mongos/README.md) |
-| AWS | [examples/aws-opensearch](examples/aws-opensearch/README.md) |
+The OpenSearch example also has [sharded](examples/opensearch-mongos/README.md) and [AWS](examples/aws-opensearch/README.md) variants. The rerank guide includes a second demo that uses MongoDB Search to supply candidates to the same stage.
 
-Design notes: [docs/design/opensearch-mongot-replacement.md](docs/design/opensearch-mongot-replacement.md).
-
-## Smaller examples
+## Learning the SDK
 
 - [Fibonacci](examples/fibonacci/README.md) (`$fibonacci`) produces a sequence
   of Fibonacci numbers, one document per number.
@@ -78,14 +65,12 @@ Design notes: [docs/design/opensearch-mongot-replacement.md](docs/design/opensea
   reads records from a JSON Lines file in an allowed folder on the server and
   returns them as documents.
 
-All examples are listed in [examples/README.md](examples/README.md).
-
 ## More documentation
 
 | Topic | Where |
 |-------|-------|
 | How the SDK works | [ARCHITECTURE.md](ARCHITECTURE.md) |
-| Shared OpenSearch code | [opensearch-extension-core/README.md](opensearch-extension-core/README.md) |
+| Demo catalog and Docker setups | [examples/README.md](examples/README.md) |
 | How the project is checked | [TESTING.md](TESTING.md) |
 
 ## License

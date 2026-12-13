@@ -36,6 +36,9 @@ use crate::sys::{
     MongoExtensionStatus, MongoExtensionStreamType, MongoExtensionVTable, MongoExtensionViewInfo,
 };
 use crate::version::{supports_selected_version, EXTENSION_API_VERSION};
+#[cfg(test)]
+use crate::window::WindowSpec;
+use crate::window::{WindowExec, WindowFactory};
 
 /// Transform used when the upstream produces no documents.
 pub type EmptyInputTransform = fn(&Document) -> Result<Document, String>;
@@ -63,6 +66,14 @@ pub struct MapStageGlobals {
     /// Optional parse-time expansion for typed transforms (`export_transform_stage_type!`); map-only
     /// macros pass `None` (always [`Expansion::SelfStage`]).
     pub expand_from_args_doc: Option<fn(Document) -> Result<Expansion, String>>,
+}
+
+static WINDOW_FACTORY: OnceLock<WindowFactory> = OnceLock::new();
+
+/// Install the bounded window constructor for this extension library.
+#[doc(hidden)]
+pub fn install_window(factory: WindowFactory) {
+    WINDOW_FACTORY.get_or_init(|| factory);
 }
 
 static MAP_ACTIVE_STAGE: OnceLock<MapStageGlobals> = OnceLock::new();
@@ -598,9 +609,19 @@ unsafe extern "C" fn log_compile(
     out: *mut *mut MongoExtensionExecAggStage,
 ) -> *mut MongoExtensionStatus {
     let this = p.cast::<LogicalObj>();
-    let e = Box::into_raw(Box::new(exec_alloc((*this).args.clone())))
-        .cast::<MongoExtensionExecAggStage>();
-    *out = e;
+    *out = std::ptr::null_mut();
+    let mut exec = exec_alloc((*this).args.clone());
+    if let Some(factory) = WINDOW_FACTORY.get() {
+        match ffi_boundary(|| {
+            let args = Document::from_reader(exec.args.as_slice()).map_err(|e| e.to_string())?;
+            factory(args)
+        }) {
+            Some(Ok(spec)) => exec.window = Some(WindowExec::new(spec)),
+            Some(Err(e)) => return status::new_error_status(-1, e),
+            None => return status::new_error_status(-1, "panic during window initialization"),
+        }
+    }
+    *out = Box::into_raw(Box::new(exec)).cast();
     status::status_ok()
 }
 
@@ -715,7 +736,7 @@ fn document_from_byte_container(c: &MongoExtensionByteContainer) -> Result<Docum
     Document::from_reader(bytes).map_err(|e| format!("decode result_document: {e}"))
 }
 
-fn empty_byte_container() -> MongoExtensionByteContainer {
+pub(crate) fn empty_byte_container() -> MongoExtensionByteContainer {
     MongoExtensionByteContainer {
         type_: MongoExtensionByteContainerType::kByteView,
         bytes: MongoExtensionByteContainerBytes {
@@ -754,6 +775,7 @@ struct ExecObj {
     base: MongoExtensionExecAggStage,
     args: Vec<u8>,
     source: *mut MongoExtensionExecAggStage,
+    window: Option<WindowExec>,
     saw_upstream_advanced: Cell<bool>,
     emitted_eof_synthetic: Cell<bool>,
 }
@@ -765,6 +787,7 @@ fn exec_alloc(args: Vec<u8>) -> ExecObj {
         },
         args,
         source: std::ptr::null_mut(),
+        window: None,
         saw_upstream_advanced: Cell::new(false),
         emitted_eof_synthetic: Cell::new(false),
     }
@@ -784,6 +807,19 @@ unsafe extern "C" fn exec_get_next(
 ) -> *mut MongoExtensionStatus {
     let this = p.cast::<ExecObj>();
     let src = (*this).source;
+    if let Some(window) = (*this).window.as_mut() {
+        return match ffi_boundary(|| window.next(src, ctx, res)) {
+            Some(Ok(st)) => st,
+            Some(Err(e)) => {
+                window.stop();
+                status::new_error_status(-1, e)
+            }
+            None => {
+                window.stop();
+                status::new_error_status(-1, "panic during bounded window execution")
+            }
+        };
+    }
     if src.is_null() {
         (*res).code = MongoExtensionGetNextResultCode::kEOF;
         let empty_view = MongoExtensionByteView {
@@ -942,15 +978,12 @@ unsafe extern "C" fn exec_set_source(
     status::status_ok()
 }
 
-unsafe extern "C" fn exec_open(_: *mut MongoExtensionExecAggStage) -> *mut MongoExtensionStatus {
-    status::status_ok()
-}
-
-unsafe extern "C" fn exec_reopen(_: *mut MongoExtensionExecAggStage) -> *mut MongoExtensionStatus {
-    status::status_ok()
-}
-
-unsafe extern "C" fn exec_close(_: *mut MongoExtensionExecAggStage) -> *mut MongoExtensionStatus {
+unsafe extern "C" fn exec_reset_window(
+    p: *mut MongoExtensionExecAggStage,
+) -> *mut MongoExtensionStatus {
+    if let Some(window) = (*p.cast::<ExecObj>()).window.as_mut() {
+        window.reset();
+    }
     status::status_ok()
 }
 
@@ -979,9 +1012,9 @@ static EXEC_VTABLE: MongoExtensionExecAggStageVTable = MongoExtensionExecAggStag
     get_name: exec_get_name,
     create_metrics: exec_create_metrics,
     set_source: exec_set_source,
-    open: exec_open,
-    reopen: exec_reopen,
-    close: exec_close,
+    open: exec_reset_window,
+    reopen: exec_reset_window,
+    close: exec_reset_window,
     explain: exec_explain,
 };
 
@@ -1162,6 +1195,7 @@ mod tests {
     #[repr(C)]
     struct FakeUpstream {
         base: MongoExtensionExecAggStage,
+        events: std::collections::VecDeque<MongoExtensionGetNextResultCode>,
         row: Option<Vec<u8>>,
         meta: Meta,
         meta_bytes: Vec<u8>,
@@ -1178,7 +1212,17 @@ mod tests {
         _: *mut MongoExtensionQueryExecutionContext,
         res: *mut MongoExtensionGetNextResult,
     ) -> *mut MongoExtensionStatus {
-        let this = &*p.cast::<FakeUpstream>();
+        let this = &mut *p.cast::<FakeUpstream>();
+        if let Some(code) = this.events.pop_front() {
+            if code != MongoExtensionGetNextResultCode::kAdvanced {
+                res.write(MongoExtensionGetNextResult {
+                    code,
+                    result_document: empty_byte_container(),
+                    result_metadata: empty_byte_container(),
+                });
+                return status::status_ok();
+            }
+        }
         match &this.row {
             Some(bytes) => {
                 (*res).code = MongoExtensionGetNextResultCode::kAdvanced;
@@ -1261,6 +1305,7 @@ mod tests {
             base: MongoExtensionExecAggStage {
                 vtable: &UPSTREAM_VTABLE,
             },
+            events: Default::default(),
             row,
             meta,
             meta_bytes: bson::to_vec(&meta_doc()).unwrap(),
@@ -1295,6 +1340,134 @@ mod tests {
 
     unsafe fn pull_row(row: Document, meta: Meta) -> Pulled {
         pull(Some(bson::to_vec(&row).unwrap()), meta, doc! {})
+    }
+
+    unsafe fn window_pull(
+        exec: *mut MongoExtensionExecAggStage,
+    ) -> (i32, MongoExtensionGetNextResultCode, Option<Document>) {
+        let mut res = std::mem::MaybeUninit::uninit();
+        let st = exec_get_next(exec, std::ptr::null_mut(), res.as_mut_ptr());
+        let code = ((*(*st).vtable).get_code)(st);
+        ((*(*st).vtable).destroy)(st);
+        let res = res.assume_init();
+        take_container(&res.result_metadata);
+        (code, res.code, take_container(&res.result_document))
+    }
+
+    #[test]
+    fn window_retains_partial_input_across_pause_and_finishes_at_eof() {
+        use MongoExtensionGetNextResultCode::*;
+        let mut upstream = FakeUpstream {
+            base: MongoExtensionExecAggStage {
+                vtable: &UPSTREAM_VTABLE,
+            },
+            row: Some(bson::to_vec(&doc! {"i":1}).unwrap()),
+            events: [kAdvanced, kPauseExecution, kEOF].into_iter().collect(),
+            meta: Meta::Borrowed,
+            meta_bytes: bson::to_vec(&meta_doc()).unwrap(),
+            doc_frees: Arc::default(),
+            meta_frees: Arc::default(),
+        };
+        let mut exec = exec_alloc(Vec::new());
+        exec.source = std::ptr::addr_of_mut!(upstream).cast();
+        exec.window = Some(WindowExec::new(WindowSpec {
+            limit: 10,
+            max_bytes: 1024,
+            finish: Box::new(Ok),
+        }));
+        let ptr = std::ptr::addr_of_mut!(exec).cast();
+        unsafe {
+            assert!(window_pull(ptr).1 == kPauseExecution);
+            assert_eq!(window_pull(ptr).2, Some(doc! {"i":1}));
+            assert!(window_pull(ptr).1 == kEOF);
+        }
+        assert_eq!(upstream.doc_frees.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn window_errors_release_buffers_and_do_not_pull_again_until_reopen() {
+        for (max_bytes, should_panic) in [(1, false), (1024, true)] {
+            let mut source = FakeUpstream {
+                base: MongoExtensionExecAggStage {
+                    vtable: &UPSTREAM_VTABLE,
+                },
+                events: Default::default(),
+                row: Some(bson::to_vec(&doc! {"i":1}).unwrap()),
+                meta: Meta::Owned,
+                meta_bytes: bson::to_vec(&meta_doc()).unwrap(),
+                doc_frees: Arc::default(),
+                meta_frees: Arc::default(),
+            };
+            let mut exec = exec_alloc(Vec::new());
+            exec.source = std::ptr::addr_of_mut!(source).cast();
+            exec.window = Some(WindowExec::new(WindowSpec {
+                limit: 1,
+                max_bytes,
+                finish: Box::new(move |rows| {
+                    assert!(!should_panic, "panic inside user callback");
+                    Ok(rows)
+                }),
+            }));
+            let ptr = std::ptr::addr_of_mut!(exec).cast();
+            unsafe {
+                assert_ne!(window_pull(ptr).0, MONGO_EXTENSION_STATUS_OK);
+                let _ = window_pull(ptr);
+                assert_eq!(source.doc_frees.load(Ordering::SeqCst), 1);
+                assert_eq!(source.meta_frees.load(Ordering::SeqCst), 1);
+                (EXEC_VTABLE.reopen)(ptr);
+                assert_ne!(window_pull(ptr).0, MONGO_EXTENSION_STATUS_OK);
+                assert_eq!(source.doc_frees.load(Ordering::SeqCst), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_window_stops_pulling_and_preserves_owned_metadata() {
+        let frees = Arc::new(AtomicUsize::new(0));
+        let mut upstream = FakeUpstream {
+            base: MongoExtensionExecAggStage {
+                vtable: &UPSTREAM_VTABLE,
+            },
+            events: Default::default(),
+            row: Some(bson::to_vec(&doc! {"n": 1}).unwrap()),
+            meta: Meta::Owned,
+            meta_bytes: bson::to_vec(&meta_doc()).unwrap(),
+            doc_frees: frees.clone(),
+            meta_frees: Arc::new(AtomicUsize::new(0)),
+        };
+        let mut exec = exec_alloc(bson::to_vec(&doc! {}).unwrap());
+        exec.window = Some(WindowExec::new(WindowSpec {
+            limit: 2,
+            max_bytes: 1024,
+            finish: Box::new(Ok),
+        }));
+        exec.source = std::ptr::addr_of_mut!(upstream).cast();
+        unsafe {
+            for expected in [true, true, false, false] {
+                let mut res = std::mem::MaybeUninit::uninit();
+                let status = exec_get_next(
+                    std::ptr::addr_of_mut!(exec).cast(),
+                    std::ptr::null_mut(),
+                    res.as_mut_ptr(),
+                );
+                assert_eq!(
+                    ((*(*status).vtable).get_code)(status),
+                    MONGO_EXTENSION_STATUS_OK
+                );
+                ((*(*status).vtable).destroy)(status);
+                let res = res.assume_init();
+                assert_eq!(
+                    take_container(&res.result_document),
+                    expected.then(|| doc! {"n":1})
+                );
+                assert_eq!(
+                    take_container(&res.result_metadata),
+                    expected.then(meta_doc)
+                );
+            }
+        }
+        assert_eq!(frees.load(Ordering::SeqCst), 2);
+        assert_eq!(upstream.meta_frees.load(Ordering::SeqCst), 2);
     }
 
     #[test]

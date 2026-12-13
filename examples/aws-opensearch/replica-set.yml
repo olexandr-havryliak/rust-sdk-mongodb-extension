@@ -16,7 +16,7 @@
         "dockerfile": "examples/aws-opensearch/Dockerfile.mongo",
         "target": "replica-set",
         "args": {
-          "MONGO_IMAGE": "${MONGO_IMAGE:-mongodb/mongodb-community-server:9.0-ubi9}"
+          "MONGO_IMAGE": "${MONGO_IMAGE:-percona/percona-server-mongodb:9.0}"
         }
       },
       "command": [
@@ -66,7 +66,7 @@
       }
     },
     "mongo-init": {
-      "image": "${MONGO_IMAGE:-mongodb/mongodb-community-server:9.0-ubi9}",
+      "image": "${MONGO_IMAGE:-percona/percona-server-mongodb:9.0}",
       "depends_on": {
         "mongo": {
           "condition": "service_healthy"
@@ -83,7 +83,7 @@
       "restart": "no"
     },
     "mongo-seed": {
-      "image": "${MONGO_IMAGE:-mongodb/mongodb-community-server:9.0-ubi9}",
+      "image": "${MONGO_IMAGE:-percona/percona-server-mongodb:9.0}",
       "depends_on": {
         "mongo-init": {
           "condition": "service_completed_successfully"

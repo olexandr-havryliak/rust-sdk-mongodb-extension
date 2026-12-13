@@ -1,0 +1,38 @@
+x-reranker: &reranker
+  image: semantic-rerank-service:local
+  build: ./service
+  cpus: 2
+
+services:
+  service-tests:
+    <<: *reranker
+    profiles: ["test"]
+    network_mode: none
+    volumes:
+      - ./service/test_server.py:/service/test_server.py:ro
+      - ./service/model_http_e2e.py:/service/model_http_e2e.py:ro
+    command: ["python", "-m", "unittest", "-v", "test_server", "model_http_e2e"]
+  model:
+    <<: *reranker
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1',8080),2).close()"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  mongo:
+    image: semantic-rerank-mongo:local
+    build:
+      context: ../..
+      dockerfile: examples/semantic-rerank/Dockerfile
+      args:
+        MONGO_IMAGE: ${MONGO_IMAGE:-percona/percona-server-mongodb:9.0}
+    depends_on:
+      model:
+        condition: service_healthy
+    volumes:
+      - ./scripts:/scripts:ro
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "quit(db.adminCommand({ping:1}).ok ? 0 : 1)"]
+      interval: 2s
+      timeout: 5s
+      retries: 45

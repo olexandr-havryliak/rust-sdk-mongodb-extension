@@ -1,24 +1,22 @@
 # Tests and integration harness
 
-This tree builds and runs **automated checks** for the workspace: **Rust unit and integration tests** (often in Docker), **end-to-end** smoke checks against a real **`mongod`** with the OpenSearch extension loaded, optional **aggregation fuzz**, and **Miri** over FFI-heavy tests in the **Rust SDK for MongoDB Extensions** (`extension-sdk-mongodb`).
+The [Rust SDK for MongoDB Extensions](../README.md) uses Docker for workspace tests, real-server checks, aggregation fuzzing and Miri. Run commands from the repository root.
 
-The Docker e2e image is intentionally focused on the current OpenSearch-backed
-`$vectorSearch` PoC. Older example extensions such as Fibonacci and
-Data federation remain in the repository as examples, but are not loaded into
-this image.
+| Extension check | What it verifies | Command |
+| --- | --- | --- |
+| OpenSearch stage registration | The standalone harness loads `$vectorSearch` into mongod and exercises it with the backend offline. | `./e2e-tests/run-e2e.sh` |
+| Semantic reranking | A separate Compose stack runs mongod and a real CPU model and checks reranking with manifest and environment-only settings. | `./examples/semantic-rerank/run-e2e.sh` |
 
-SDK purpose and the OpenSearch examples: [README](../README.md). Host lifecycle
-and stage contracts: [ARCHITECTURE.md](../ARCHITECTURE.md). How to run every
-check: [TESTING.md](../TESTING.md).
+For tests with a live OpenSearch backend, see the [OpenSearch demo](../examples/opensearch/README.md). For scoring-service tests, see the [rerank guide](../examples/semantic-rerank/README.md). The [testing guide](../TESTING.md) covers workspace checks and CI.
 
 ---
 
 ## Prerequisites
 
 - **Docker** with Compose v2 (`docker compose`)
-- Network access to pull **`mongodb/mongodb-community-server:9.0-ubi9`** (or your `MONGO_IMAGE` override) and **`rust:bookworm`** (or `RUST_TEST_IMAGE` for Rust-in-Docker commands)
+- Network access to pull **`percona/percona-server-mongodb:9.0`** (or your `MONGO_IMAGE` override) and **`rust:bookworm`** (or `RUST_TEST_IMAGE` for Rust-in-Docker commands)
 
-Extensions are **Linux-only** in upstream MongoDB; these scripts default to the official UBI9 community-server image.
+Extensions are **Linux-only** in upstream MongoDB; these scripts default to the Percona Server for MongoDB 9.0 image.
 
 ---
 
@@ -31,7 +29,7 @@ Extensions are **Linux-only** in upstream MongoDB; these scripts default to the 
 
 ### Rust crates without a full Mongo stack
 
-From the repo root, either use a local **`cargo`** or the helper script that runs **`cargo test --workspace`** inside **`rust:bookworm`** (see **Executing → Rust workspace tests in Docker**).
+Run `./e2e-tests/run-sdk-tests-docker.sh` to build and test the workspace inside the Rust toolchain container.
 
 ### Fuzz binary
 
@@ -59,7 +57,7 @@ Override the toolchain image: **`RUST_TEST_IMAGE=my-registry/rust:nightly ./e2e-
 
 ### End-to-end: `mongod` + `mongosh` scripts
 
-Builds the e2e image, starts **`mongod`** from **`mongodb/mongodb-community-server:9.0-ubi9`** with **`featureFlagExtensionsAPI`**, **`--extensionsConfigPath /etc/mongo/extensions`**, and **`--loadExtensions opensearch`**, then runs a load smoke test for **`$vectorSearch`**. The smoke test expects OpenSearch connection errors because this minimal e2e stack does not start OpenSearch; that still verifies that MongoDB loaded and registered the extension stage instead of rejecting it as unknown. The local test library is unsigned, so the harness also sets **`featureFlagExtensionsApiSignatureValidation=false`**; production deployments should use the server’s expected signing/validation flow.
+Builds the e2e image, starts **`mongod`** from **`percona/percona-server-mongodb:9.0`** with **`featureFlagExtensionsAPI`**, **`--extensionsConfigPath /etc/mongo/extensions`**, and **`--loadExtensions opensearch`**, then runs a load smoke test for **`$vectorSearch`**. The smoke test expects OpenSearch connection errors because this minimal e2e stack does not start OpenSearch; that still verifies that MongoDB loaded and registered the extension stage instead of rejecting it as unknown. The local test library is unsigned, so the harness also sets **`featureFlagExtensionsApiSignatureValidation=false`**; production deployments should use the server’s expected signing/validation flow.
 
 ```bash
 chmod +x e2e-tests/run-e2e.sh
@@ -69,7 +67,7 @@ chmod +x e2e-tests/run-e2e.sh
 Override MongoDB base image:
 
 ```bash
-MONGO_IMAGE=mongodb/mongodb-community-server:9.0-ubi9 ./e2e-tests/run-e2e.sh
+MONGO_IMAGE=percona/percona-server-mongodb:9.0 ./e2e-tests/run-e2e.sh
 ```
 
 ### Experimental router-only distributed lookup

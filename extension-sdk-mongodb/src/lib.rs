@@ -44,6 +44,7 @@ pub mod stage_properties;
 pub mod status;
 pub mod transform_stage;
 pub mod version;
+pub mod window;
 
 pub use extension_sys_mongodb as sys;
 
@@ -357,5 +358,44 @@ macro_rules! export_source_stage {
                 extension_out,
             )
         }
+    };
+}
+
+/// Export a bounded blocking transform from a BSON-to-window constructor.
+/// An optional initializer receives the host-provided extension options before stage registration.
+#[macro_export]
+macro_rules! export_window_stage {
+    ($name:literal, $factory:path $(, $initialize:path)? $(,)?) => {
+        fn __window_properties() -> bson::Document {
+            $crate::StagePlan::blocking_default()
+                .properties
+                .to_document()
+        }
+        fn __window_expand(args: bson::Document) -> Result<$crate::Expansion, String> {
+            $factory(args)?;
+            Ok($crate::Expansion::SelfStage)
+        }
+        unsafe fn __window_init(
+            _: *const $crate::sys::MongoExtensionHostPortal,
+        ) -> Result<(), String> {
+            $( $initialize(&$crate::host::extension_options_snapshot().unwrap_or_default())?; )?
+            $crate::map_transform::install_window($factory);
+            Ok(())
+        }
+        fn __window_unused(
+            _: &bson::Document,
+            _: &bson::Document,
+        ) -> Result<bson::Document, String> {
+            Err("window executor was not initialized".into())
+        }
+        $crate::__export_map_stage_common!(
+            $name,
+            false,
+            __window_unused,
+            None,
+            Some(__window_init),
+            __window_properties,
+            Some(__window_expand)
+        );
     };
 }

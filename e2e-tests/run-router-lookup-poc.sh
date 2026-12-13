@@ -2,7 +2,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
-export MONGO_IMAGE="${MONGO_IMAGE:-mongodb/mongodb-community-server:9.0-ubi9}"
+export MONGO_IMAGE="${MONGO_IMAGE:-percona/percona-server-mongodb:9.0}"
 COMPOSE=(docker compose -f e2e-tests/router-lookup/docker-compose.yml --project-name rust-sdk-router-lookup-poc)
 cleanup() {
   local rc=$?

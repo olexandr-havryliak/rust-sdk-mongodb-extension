@@ -6,7 +6,7 @@ services:
       context: ../..
       dockerfile: examples/opensearch/Dockerfile
       args:
-        MONGO_IMAGE: ${MONGO_IMAGE:-mongodb/mongodb-community-server:9.0-ubi9}
+        MONGO_IMAGE: ${MONGO_IMAGE:-percona/percona-server-mongodb:9.0}
     command:
       [
         "mongod",
@@ -40,7 +40,7 @@ services:
       start_period: 15s
 
   mongo-init:
-    image: ${MONGO_IMAGE:-mongodb/mongodb-community-server:9.0-ubi9}
+    image: ${MONGO_IMAGE:-percona/percona-server-mongodb:9.0}
     depends_on:
       mongo:
         condition: service_healthy
@@ -50,7 +50,7 @@ services:
     restart: "no"
 
   mongo-seed:
-    image: ${MONGO_IMAGE:-mongodb/mongodb-community-server:9.0-ubi9}
+    image: ${MONGO_IMAGE:-percona/percona-server-mongodb:9.0}
     depends_on:
       mongo-init:
         condition: service_completed_successfully

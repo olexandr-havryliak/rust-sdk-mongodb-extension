@@ -1,0 +1,9 @@
+services:
+  mongo:
+    image: semantic-rerank-mongo:env-only
+    build:
+      args:
+        RERANK_MANIFEST: tests/env-only.conf
+    environment:
+      RERANK_ENDPOINT: http://model:8080/rerank
+      RERANK_MODEL: cross-encoder/ms-marco-MiniLM-L6-v2

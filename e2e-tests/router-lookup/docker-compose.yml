@@ -1,6 +1,6 @@
 services:
   config:
-    image: ${MONGO_IMAGE:-mongodb/mongodb-community-server:9.0-ubi9}
+    image: ${MONGO_IMAGE:-percona/percona-server-mongodb:9.0}
     entrypoint: [mongod]
     command: [--configsvr, --replSet, csrs, --port, "27017", --bind_ip_all]
     environment:
@@ -10,7 +10,7 @@ services:
     volumes:
       - ./scripts:/scripts:ro
   shard0:
-    image: ${MONGO_IMAGE:-mongodb/mongodb-community-server:9.0-ubi9}
+    image: ${MONGO_IMAGE:-percona/percona-server-mongodb:9.0}
     entrypoint: [mongod]
     command: [--shardsvr, --replSet, shard0, --port, "27017", --bind_ip_all]
     environment:
@@ -19,7 +19,7 @@ services:
     volumes:
       - ./scripts:/scripts:ro
   shard1:
-    image: ${MONGO_IMAGE:-mongodb/mongodb-community-server:9.0-ubi9}
+    image: ${MONGO_IMAGE:-percona/percona-server-mongodb:9.0}
     entrypoint: [mongod]
     command: [--shardsvr, --replSet, shard1, --port, "27017", --bind_ip_all]
     environment:
@@ -32,7 +32,7 @@ services:
       context: ../..
       dockerfile: e2e-tests/router-lookup/Dockerfile
       args:
-        MONGO_IMAGE: ${MONGO_IMAGE:-mongodb/mongodb-community-server:9.0-ubi9}
+        MONGO_IMAGE: ${MONGO_IMAGE:-percona/percona-server-mongodb:9.0}
     command:
       - --configdb
       - csrs/config:27017

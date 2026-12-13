@@ -88,11 +88,11 @@ class ExampleIsolationTests(unittest.TestCase):
             self.assertEqual(build["dockerfile"], "examples/aws-opensearch/Dockerfile.mongo")
             self.assertEqual(build["target"], topology)
             self.assertEqual(build["args"]["MONGO_IMAGE"],
-                             "${MONGO_IMAGE:-mongodb/mongodb-community-server:9.0-ubi9}")
+                             "${MONGO_IMAGE:-percona/percona-server-mongodb:9.0}")
 
     def test_aws_mongo_image_assigns_data_directories_to_runtime_user(self):
         dockerfile = (EXAMPLES / "aws-opensearch/Dockerfile.mongo").read_text()
-        self.assertIn("chown -R 999:999 /data/db /data/configdb", dockerfile)
+        self.assertIn("chown -R mongodb /data/db /data/configdb", dockerfile)
 
     def test_terraform_documents_standard_credential_exports(self):
         terraform = EXAMPLES / "aws-opensearch/terraform"

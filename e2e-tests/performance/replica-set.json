@@ -35,7 +35,7 @@
         "dockerfile": "e2e-tests/performance/Dockerfile",
         "target": "replica-set",
         "args": {
-          "MONGO_IMAGE": "${MONGO_IMAGE:-mongodb/mongodb-community-server:9.0-ubi9}"
+          "MONGO_IMAGE": "${MONGO_IMAGE:-percona/percona-server-mongodb:9.0}"
         }
       }
     },
@@ -46,7 +46,7 @@
         "dockerfile": "e2e-tests/performance/Dockerfile",
         "target": "driver",
         "args": {
-          "MONGO_IMAGE": "${MONGO_IMAGE:-mongodb/mongodb-community-server:9.0-ubi9}"
+          "MONGO_IMAGE": "${MONGO_IMAGE:-percona/percona-server-mongodb:9.0}"
         }
       },
       "cpus": 2,

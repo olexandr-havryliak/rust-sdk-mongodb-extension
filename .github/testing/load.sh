@@ -15,7 +15,7 @@ case "$topology" in
     'Optional: LOAD_CONCURRENCY=1,4,16,64 LOAD_REQUESTS=8 LOAD_TARGET_RPS=0 LOAD_SOAK_SECONDS=0'; exit 0 ;;
   *) echo "Unknown topology: $topology" >&2; exit 2 ;;
 esac
-export MONGO_IMAGE="${MONGO_IMAGE:-mongodb/mongodb-community-server:9.0-ubi9}"
+export MONGO_IMAGE="${MONGO_IMAGE:-percona/percona-server-mongodb:9.0}"
 export LOAD_TOPOLOGY=$topology
 report="$ROOT/reports/performance/load/$topology"
 COMPOSE=(docker compose -f "e2e-tests/performance/$topology.json" --project-name sdk-performance-load)
@@ -41,8 +41,6 @@ fi
 mkdir -p "$report"
 rm -f "$report/checks.xml" "$report/setup.xml" "$report/load.json" "$report/resources.jsonl" "$report/processes.jsonl"
 trap cleanup EXIT
-# BuildKit can consume the base image without tagging it locally, so inspect would fail.
-docker pull "$MONGO_IMAGE"
 "${COMPOSE[@]}" build
 wait_for() {
   local service=$1 expression=$2

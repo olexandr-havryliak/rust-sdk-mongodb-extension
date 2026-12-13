@@ -1,9 +1,6 @@
 # Router-only lookup proof of concept
 
-Experimental, not the sharded OpenSearch integration. This harness isolates
-post-bind distributed planning in the Rust SDK for MongoDB Extensions. It does
-not change MongoDB server code and does not use a separate MongoDB client inside
-the extension.
+This Docker harness isolates post-bind distributed planning in the Rust SDK for MongoDB Extensions. It tests how mongos resolves candidate document keys through a generated lookup. The [sharded OpenSearch demo](../../examples/opensearch-mongos/README.md) exercises the full retrieval pipeline.
 
 ## Run
 
@@ -17,7 +14,7 @@ bash e2e-tests/run-router-lookup-poc.sh
 The second command builds the library, initializes the cluster, runs assertions,
 and removes its containers, network, and anonymous volumes on exit. No local
 Rust toolchain or mongosh is needed. `MONGO_IMAGE` overrides the default official
-`mongodb/mongodb-community-server:9.0-ubi9` image.
+`percona/percona-server-mongodb:9.0` image.
 
 ## Topology and assertions
 

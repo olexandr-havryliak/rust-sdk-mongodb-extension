@@ -57,7 +57,7 @@ The Docker images in this repo set **`allowedRoot: /federation-data`** in the ex
 ## Requirements
 
 - Docker with Compose v2 (`docker compose`)
-- Network access to pull **`mongodb/mongodb-community-server:9.0-ubi9`** (or your override) and the Rust builder image
+- Network access to pull **`percona/percona-server-mongodb:9.0`** (or your override) and the Rust builder image
 
 ## Run (from repository root)
 
@@ -68,7 +68,7 @@ chmod +x examples/data-federation/run-demo.sh
 
 **`mongod`** listens on host port **27022** while the stack is up.
 
-The container uses the official **`mongodb/mongodb-community-server:9.0-ubi9`** image, reads the extension manifest from **`/etc/mongo/extensions/datafederation.conf`** via **`--extensionsConfigPath /etc/mongo/extensions`**, and loads the unsigned demo library with signature validation disabled for this local stack.
+The container uses the Percona Server for MongoDB image (`percona/percona-server-mongodb:9.0`), reads the extension manifest from **`/etc/mongo/extensions/datafederation.conf`** via **`--extensionsConfigPath /etc/mongo/extensions`**, and loads the unsigned demo library with signature validation disabled for this local stack.
 
 ### Keep MongoDB running
 
@@ -81,7 +81,7 @@ mongosh --port 27022
 ### Override the MongoDB image
 
 ```bash
-MONGO_IMAGE=mongodb/mongodb-community-server:9.0-ubi9 ./examples/data-federation/run-demo.sh up
+MONGO_IMAGE=percona/percona-server-mongodb:9.0 ./examples/data-federation/run-demo.sh up
 ```
 
 ## Manual Compose
@@ -129,7 +129,7 @@ Edit files under **`examples/data-federation/fixtures/`** on the host; the conta
 
 ## Tests
 
-- **Unit tests:** `cargo test -p data_federation_extension` — includes **`stage_extension_parameters`** (BSON **`path`** / **`maxDocuments`**) and **`extension_options_parameters`** (JSON and YAML **`allowedRoot`**, **`allowSymlinks`**, **`maxLineBytes`**, **`maxDocumentBytes`**, defaults, invalid UTF-8), plus path rules, JSONL parsing, and line limits.
+- **Unit tests:** `./e2e-tests/run-sdk-tests-docker.sh` (from the repository root) runs the workspace suite, including the data federation crate — includes **`stage_extension_parameters`** (BSON **`path`** / **`maxDocuments`**) and **`extension_options_parameters`** (JSON and YAML **`allowedRoot`**, **`allowSymlinks`**, **`maxLineBytes`**, **`maxDocumentBytes`**, defaults, invalid UTF-8), plus path rules, JSONL parsing, and line limits.
 - **E2E:** `bash examples/data-federation/run-demo.sh` builds this example's image, runs [`scripts/demo.js`](scripts/demo.js) in its own MongoDB container, and removes the containers and volumes afterward.
 
 Implementation: [`data-federation-extension/`](data-federation-extension/) (`cdylib`).

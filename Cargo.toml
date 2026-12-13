@@ -11,6 +11,7 @@ members = [
     "e2e-tests/performance/fixture",
     "e2e-tests/performance/driver",
     "examples/fibonacci/fibonacci-extension",
+    "examples/semantic-rerank/extension",
     "examples/http-fetch/http-fetch-extension",
     "examples/data-federation/data-federation-extension",
     "opensearch-extension-core",
