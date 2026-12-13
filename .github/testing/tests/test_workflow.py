@@ -12,7 +12,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
 CHECKS = ("fmt", "clippy", "tests", "audit", "abi", "asan")
-ALL_CHECKS = (*CHECKS, "sdk", "e2e", "bench", "load", "miri")
+ALL_CHECKS = (*CHECKS, "sdk", "e2e", "semantic-rerank", "bench", "load", "miri")
 
 
 def load(path):
@@ -105,6 +105,7 @@ class WorkflowTests(unittest.TestCase):
         testing = (ROOT / "TESTING.md").read_text()
         self.assertIn("bash ./run-workflows-local.sh", testing)
         self.assertIn("run-sdk-tests-docker.sh", testing)
+        self.assertIn(".github/testing/semantic-rerank.sh", testing)
 
     def test_legacy_checks_also_bound_container_resources(self):
         for script in ("run-sdk-tests-docker.sh", "run-miri-docker.sh"):
@@ -137,7 +138,7 @@ class LocalWorkflowTests(unittest.TestCase):
                 scripts / "run-docker.sh": '"$1"',
                 e2e / "run-sdk-tests-docker.sh": "sdk",
                 e2e / "run-miri-docker.sh": "miri",
-                **{scripts / f"{name}.sh": name for name in ("e2e", "bench", "load")},
+                **{scripts / f"{name}.sh": name for name in ("e2e", "semantic-rerank", "bench", "load")},
             }
             for path, argument in commands.items():
                 path.write_text(
@@ -172,11 +173,21 @@ class LocalWorkflowTests(unittest.TestCase):
         e2e = load(ROOT / ".github/workflows/e2e.yml")
         self.assertIn("e2e-tests/run-sdk-tests-docker.sh", e2e["jobs"]["sdk-tests"]["steps"][1]["run"])
         self.assertIn(".github/testing/e2e.sh", e2e["jobs"]["docker-e2e"]["steps"][1]["run"])
+        self.assertIn(
+            ".github/testing/semantic-rerank.sh",
+            e2e["jobs"]["semantic-rerank"]["steps"][1]["run"],
+        )
         miri = load(ROOT / ".github/workflows/miri.yml")
         self.assertIn("e2e-tests/run-miri-docker.sh", miri["jobs"]["miri-sdk"]["steps"][1]["run"])
         script = (ROOT / ".github/testing/e2e.sh").read_text()
         self.assertIn("trap cleanup EXIT", script)
         self.assertIn("down -v --remove-orphans", script)
+        rerank_script = (ROOT / ".github/testing/semantic-rerank.sh").read_text()
+        self.assertIn("trap cleanup EXIT", rerank_script)
+        self.assertIn("down -v --remove-orphans", rerank_script)
+        self.assertIn("service-tests", rerank_script)
+        self.assertIn("examples/semantic-rerank/run-e2e.sh", rerank_script)
+        self.assertIn("examples/semantic-rerank/run-demo.sh search", rerank_script)
 
 
 if __name__ == "__main__":

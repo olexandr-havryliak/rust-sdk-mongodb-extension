@@ -36,9 +36,6 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
-      - name: Test the inference service in Docker
-        run: docker compose -f examples/semantic-rerank/docker-compose.yml run --build --rm service-tests
-      - name: Exercise the MongoDB stage with the local CPU reranker
-        run: ./examples/semantic-rerank/run-e2e.sh
-      - name: Exercise full-text search followed by reranking
-        run: ./examples/semantic-rerank/run-demo.sh search
+      - name: Semantic rerank service tests, MongoDB e2e, and search demo
+        run: |
+          bash .github/testing/semantic-rerank.sh

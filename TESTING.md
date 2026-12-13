@@ -16,8 +16,8 @@ bash ./run-workflows-local.sh
 
 This runs every GitHub workflow's checks in order: formatting, Clippy,
 unit/property/doc tests, dependency audit, C ABI/UBSan, ASan, the standard SDK
-test script, MongoDB e2e plus aggregation fuzz, SDK benchmarks, sequential
-replica-set/mongos load tests, and Miri. Checks never overlap.
+test script, MongoDB e2e plus aggregation fuzz, semantic rerank service/e2e/search
+checks, SDK benchmarks, sequential replica-set/mongos load tests, and Miri. Checks never overlap.
 The pinned testing image is built once. A failed check does not skip later
 checks; the final exit status is nonzero if any check failed. An image build
 failure stops the run before checks start.
@@ -55,6 +55,7 @@ bash .github/testing/run-docker.sh abi
 bash .github/testing/run-docker.sh asan
 bash e2e-tests/run-sdk-tests-docker.sh
 bash .github/testing/e2e.sh
+bash .github/testing/semantic-rerank.sh
 bash .github/testing/bench.sh
 bash .github/testing/load.sh
 bash e2e-tests/run-miri-docker.sh
@@ -76,6 +77,7 @@ workflow wrapper; override with `ITERATIONS`.
 | ASan | SDK/sys/ABI/performance fixture tests and C/Rust FFI harness | Native nextest JUnit, harness JUnit and ASan diagnostics |
 | Standard SDK | `cargo test --workspace`, including doc tests | Console logs |
 | E2e/fuzz | MongoDB extension load and randomized aggregation driver | Console logs |
+| Semantic rerank | Rerank inference service tests, MongoDB `$semanticRerank` e2e, and full-text search demo | Console logs |
 | Benchmarks | Criterion timing, Callgrind instructions, DHAT allocations | JSON/HTML/profiles; execution JUnit, no latency gate |
 | Load | Real MongoDB replica-set and mongos source/map workloads and interruption controls | JSON/CSV, resource samples and correctness JUnit |
 | Miri | SDK library and selected integration tests | Console logs |
@@ -144,7 +146,8 @@ requires a pushed commit/PR and cannot be reproduced without GitHub's context.
 
 The existing [MongoDB e2e/fuzzer workflow](.github/workflows/e2e.yml) and
 [Miri workflow](.github/workflows/miri.yml) remain independent. The smoke/fuzz job calls
-`.github/testing/e2e.sh`. The SDK and Miri jobs invoke their Docker scripts
+`.github/testing/e2e.sh`, and the semantic-rerank job calls
+`.github/testing/semantic-rerank.sh`. The SDK and Miri jobs invoke their Docker scripts
 directly from `e2e-tests`.
 
 The independent benchmark and load workflows run short PR checks and longer
