@@ -2,7 +2,7 @@ services:
   config:
     image: ${MONGO_IMAGE:-percona/percona-server-mongodb:9.0}
     entrypoint: [mongod]
-    command: [--configsvr, --replSet, csrs, --port, "27017", --bind_ip_all]
+    command: [--configsvr, --dbpath, /data/db, --replSet, csrs, --port, "27017", --bind_ip_all]
     environment:
       RS_NAME: csrs
       RS_CONFIG: "true"
