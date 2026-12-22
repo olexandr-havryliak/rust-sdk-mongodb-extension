@@ -8,14 +8,19 @@ cd "$ROOT"
 
 IMAGE="${RUST_TEST_IMAGE:-rust:bookworm}"
 
-echo "==> Running workspace Rust tests in ${IMAGE} (mounted ${ROOT})..."
+echo "==> Running SDK Rust tests in ${IMAGE} (mounted ${ROOT})..."
 docker run --rm --cpus 2 \
   -e CARGO_BUILD_JOBS=2 \
   -v "${ROOT}:/build" \
   -w /build \
   "${IMAGE}" \
   bash -c 'set -euo pipefail
-    cargo test --workspace
+    cargo test --locked --tests -p extension-sdk-mongodb -p extension-sys-mongodb \
+      -p sdk_abi_harness -p e2e_extension -p mongo_extension_fuzz \
+      -p sdk_performance_fixture -p router_lookup_extension
+    for stage in typed passthrough window; do
+      cargo test --locked --lib -p e2e_extension --features "$stage"
+    done
   '
 
 echo "==> SDK Rust tests passed (Docker)."

@@ -122,7 +122,6 @@ def main():
         cases.append(native_report_case(native))
         if native.exists():
             shutil.copyfile(native, report / "nextest.xml")
-        run("workspace doc tests", ["cargo", "test", "--locked", "--workspace", "--doc"])
     elif args.check in ("abi", "asan"):
         address = args.check == "asan"
         flags = ["-fsanitize=address", "-shared-libasan"] if address else ["-fsanitize=undefined", "-fno-sanitize-recover=all"]

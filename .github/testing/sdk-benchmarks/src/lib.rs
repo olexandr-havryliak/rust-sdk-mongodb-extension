@@ -186,7 +186,7 @@ impl SdkCursor {
             ((*(*parse).vtable).destroy)(parse);
             let ast = element.parse_or_ast.ast;
             let mut logical = ptr::null_mut();
-            check_status(((*(*ast).vtable).bind)(ast, ptr::null(), &mut logical)).unwrap();
+            check_status(((*(*ast).vtable).promote)(ast, ptr::null(), &mut logical)).unwrap();
             ((*(*ast).vtable).destroy)(ast);
             let mut exec = ptr::null_mut();
             check_status(((*(*logical).vtable).compile)(logical, &mut exec)).unwrap();

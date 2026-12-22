@@ -21,7 +21,7 @@ pub unsafe fn write_supported_versions(out: *mut MongoExtensionAPIVersionVector)
         return;
     }
     (*out).len = SUPPORTED_EXTENSION_API_VERSIONS.len() as u64;
-    (*out).versions = SUPPORTED_EXTENSION_API_VERSIONS.as_ptr().cast_mut();
+    (*out).versions = SUPPORTED_EXTENSION_API_VERSIONS.as_ptr();
 }
 
 /// Returns true if `selected_version` is one of the API versions this SDK can instantiate.
@@ -32,10 +32,10 @@ pub fn supports_selected_version(selected_version: MongoExtensionAPIVersion) -> 
 
 /// Returns true if `host_versions` contains a compatible slot for `extension_version`.
 ///
-/// ```compile_fail
+/// ```rust
 /// use extension_sdk_mongodb::{sys::MongoExtensionAPIVersionVector, version::*};
 /// let versions = MongoExtensionAPIVersionVector { len: 0, versions: std::ptr::null_mut() };
-/// host_supports_extension(&versions, EXTENSION_API_VERSION);
+/// unsafe { host_supports_extension(&versions, EXTENSION_API_VERSION) };
 /// ```
 /// # Safety
 /// Unless empty or null, `host_versions.versions` must point to `len` initialized,
@@ -44,21 +44,16 @@ pub unsafe fn host_supports_extension(
     host_versions: &MongoExtensionAPIVersionVector,
     extension_version: MongoExtensionAPIVersion,
 ) -> bool {
-    if host_versions.len == 0 || host_versions.versions.is_null() {
+    if host_versions.len == 0
+        || host_versions.versions.is_null()
+        || host_versions.len
+            > (isize::MAX as usize / std::mem::size_of::<MongoExtensionAPIVersion>()) as u64
+    {
         return false;
     }
     let slice =
         unsafe { std::slice::from_raw_parts(host_versions.versions, host_versions.len as usize) };
-    let mut found_major = false;
-    let mut found_minor = false;
-    for host in slice {
-        if host.major == extension_version.major {
-            found_major = true;
-            if host.minor >= extension_version.minor {
-                found_minor = true;
-                break;
-            }
-        }
-    }
-    found_major && found_minor
+    slice
+        .iter()
+        .any(|host| host.major == extension_version.major && host.minor >= extension_version.minor)
 }

@@ -12,6 +12,8 @@ use crate::stage_properties::StageProperties;
 
 /// Implement this trait for a transform stage, then export it with [`export_transform_stage_type!`](crate::export_transform_stage_type).
 pub trait TransformStage: Sized + Send + 'static {
+    /// Optional query shape, dependency and rewrite callbacks.
+    const HOOKS: crate::planner::StageHooks = crate::planner::StageHooks::DEFAULT;
     /// Stage key including leading `$`, must match BSON (`{ Self::NAME: <args> }`).
     const NAME: &'static str;
     /// Parsed inner object for `{ Self::NAME: <args> }`.

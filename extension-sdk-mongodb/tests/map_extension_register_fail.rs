@@ -70,7 +70,12 @@ fn map_initialize_fails_when_register_fails_after_hook() {
         let init_st = ((*ev).initialize)(out, std::ptr::from_ref(host.portal()));
         assert!(!init_st.is_null());
         let iv = (*init_st).vtable;
-        assert_ne!(((*iv).get_code)(init_st), MONGO_EXTENSION_STATUS_OK);
+        assert_eq!(((*iv).get_code)(init_st), 99);
+        let reason = ((*iv).get_reason)(init_st);
+        assert_eq!(
+            std::slice::from_raw_parts(reason.data, reason.len as usize),
+            b"register_stage_descriptor failed (mock)"
+        );
         ((*iv).destroy)(init_st);
     }
     assert!(INIT_HOOK_RAN.load(Ordering::SeqCst));

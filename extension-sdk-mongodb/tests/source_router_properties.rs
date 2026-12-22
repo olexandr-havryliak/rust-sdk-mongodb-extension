@@ -50,6 +50,8 @@ impl SourceStage for RouterSource {
 #[test]
 fn source_macro_passes_bound_namespace_to_merging_pipeline() {
     let catalog = CatalogContext {
+        shard_id: None,
+        will_be_merged: false,
         database_name: "shop".into(),
         collection_name: "products".into(),
         uuid: None,

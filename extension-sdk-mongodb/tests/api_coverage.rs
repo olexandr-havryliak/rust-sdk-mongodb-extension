@@ -323,6 +323,7 @@ fn host_set_services_vtable_register_and_extension_options() {
         mark_idle_thread_block: mock_mark_idle_thread_block,
         create_host_agg_stage_parse_node: mock_create_host_agg_stage_parse_node,
         create_id_lookup: mock_create_id_lookup,
+        create_document_results_and_metadata: None,
     };
 
     let portal = MongoExtensionHostPortal {
@@ -393,6 +394,7 @@ fn get_extension_impl_rejects_incompatible_api_version() {
         mark_idle_thread_block: mock_mark_idle_thread_block,
         create_host_agg_stage_parse_node: mock_create_host_agg_stage_parse_node,
         create_id_lookup: mock_create_id_lookup,
+        create_document_results_and_metadata: None,
     };
     let svcs = MongoExtensionHostServices {
         vtable: &HOST_SVCS_VTABLE,
@@ -413,4 +415,50 @@ fn get_extension_impl_rejects_incompatible_api_version() {
         assert_eq!(((*vt).get_code)(st), -1);
         ((*vt).destroy)(st);
     }
+}
+
+#[test]
+fn query_context_has_five_slots_in_9_0_9() {
+    assert_eq!(
+        std::mem::size_of::<extension_sdk_mongodb::sys::MongoExtensionQueryExecutionContextVTable>(
+        ),
+        5 * std::mem::size_of::<usize>()
+    );
+}
+#[test]
+fn host_services_has_seven_slots_in_9_0_9() {
+    assert_eq!(
+        std::mem::size_of::<MongoExtensionHostServicesVTable>(),
+        7 * std::mem::size_of::<usize>()
+    );
+}
+
+#[test]
+fn query_callbacks_follow_deadline_without_moving_it() {
+    use extension_sdk_mongodb::sys::MongoExtensionQueryExecutionContextVTable as V;
+    let slot = std::mem::size_of::<usize>();
+    assert_eq!(std::mem::offset_of!(V, get_deadline_timestamp_ms), 2 * slot);
+    assert_eq!(std::mem::offset_of!(V, get_host_metrics), 3 * slot);
+    assert_eq!(std::mem::offset_of!(V, set_batch_size), 4 * slot);
+}
+#[test]
+fn ast_promotion_and_namespace_slots_are_stable() {
+    use extension_sdk_mongodb::sys::MongoExtensionAggStageAstNodeVTable as V;
+    let slot = std::mem::size_of::<usize>();
+    assert_eq!(std::mem::offset_of!(V, promote), 3 * slot);
+    assert_eq!(std::mem::offset_of!(V, bind_resolved_namespace), 6 * slot);
+}
+#[test]
+fn shard_context_follows_existing_catalog_fields() {
+    use extension_sdk_mongodb::sys::{
+        MongoExtensionByteView as View, MongoExtensionCatalogContext as C,
+    };
+    assert_eq!(
+        std::mem::offset_of!(C, shard_id),
+        std::mem::offset_of!(C, verbosity) + 4
+    );
+    assert_eq!(
+        std::mem::offset_of!(C, will_be_merged),
+        std::mem::offset_of!(C, shard_id) + std::mem::size_of::<View>()
+    );
 }

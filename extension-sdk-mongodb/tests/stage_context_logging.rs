@@ -7,21 +7,20 @@ use extension_sdk_mongodb::stage_context::StageContext;
 use extension_sdk_mongodb::status;
 use extension_sdk_mongodb::sys::{
     MongoExtensionHostServices, MongoExtensionHostServicesVTable, MongoExtensionLogMessage,
-    MongoExtensionLogSeverity, MongoExtensionLogType, MongoExtensionLogger,
-    MongoExtensionLoggerVTable, MongoExtensionStatus,
+    MongoExtensionLogType, MongoExtensionLogger, MongoExtensionLoggerVTable, MongoExtensionStatus,
 };
 
 static CAPTURED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 unsafe extern "C" fn mock_should_log(
-    _: MongoExtensionLogSeverity,
-    _: MongoExtensionLogType,
+    level: u32,
+    typ: MongoExtensionLogType,
     allow: *mut bool,
 ) -> *mut MongoExtensionStatus {
     if !allow.is_null() {
-        *allow = true;
+        *allow = typ == MongoExtensionLogType::kLog || level == 5;
     }
-    std::ptr::null_mut()
+    status::status_ok()
 }
 
 unsafe extern "C" fn mock_log(msg: *const MongoExtensionLogMessage) -> *mut MongoExtensionStatus {
@@ -29,7 +28,7 @@ unsafe extern "C" fn mock_log(msg: *const MongoExtensionLogMessage) -> *mut Mong
     let slice = std::slice::from_raw_parts(m.message.data, m.message.len as usize);
     let s = String::from_utf8_lossy(slice).into_owned();
     CAPTURED.lock().expect("cap").push(s);
-    std::ptr::null_mut()
+    status::status_ok()
 }
 
 static LOGGER_VT: MongoExtensionLoggerVTable = MongoExtensionLoggerVTable {
@@ -95,6 +94,7 @@ fn stage_context_log_info_forwards_to_host_logger() {
         mark_idle_thread_block: mock_mark_idle,
         create_host_agg_stage_parse_node: mock_create_parse,
         create_id_lookup: mock_create_id,
+        create_document_results_and_metadata: None,
     };
     let svcs = MongoExtensionHostServices { vtable: &SVCS_VT };
     // SAFETY: svcs is readable here and its callback table has static storage.
@@ -102,7 +102,12 @@ fn stage_context_log_info_forwards_to_host_logger() {
 
     let mut ctx = StageContext::new();
     ctx.log_info("hello-sdk");
+    ctx.log_debug(1, "hidden");
+    ctx.log_debug(5, "verbose");
 
     let v = CAPTURED.lock().expect("cap");
-    assert_eq!(v.as_slice(), &["hello-sdk".to_string()]);
+    assert_eq!(
+        v.as_slice(),
+        &["hello-sdk".to_string(), "verbose".to_string()]
+    );
 }

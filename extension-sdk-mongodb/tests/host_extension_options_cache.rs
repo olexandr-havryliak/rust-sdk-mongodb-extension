@@ -89,6 +89,7 @@ fn cache_extension_options_from_portal_populates_snapshot() {
         mark_idle_thread_block: mock_mark_idle,
         create_host_agg_stage_parse_node: mock_create_parse,
         create_id_lookup: mock_create_id,
+        create_document_results_and_metadata: None,
     };
     let portal = MongoExtensionHostPortal {
         vtable: &PORTAL_VT,

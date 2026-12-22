@@ -48,10 +48,9 @@ unsafe extern "C" fn err_set_reason(
     p: *mut MongoExtensionStatus,
     r: MongoExtensionByteView,
 ) -> *mut MongoExtensionStatus {
-    let text = if r.data.is_null() || r.len == 0 {
-        String::new()
-    } else {
-        String::from_utf8_lossy(std::slice::from_raw_parts(r.data, r.len as usize)).into_owned()
+    let text = match crate::byte_buf::bytes(&r) {
+        Ok(bytes) => String::from_utf8_lossy(bytes),
+        Err(e) => return e.into_raw_status(),
     };
     (*p.cast::<OwnedErrorStatus>()).reason = reason_cstring(&text);
     status_ok()
@@ -61,6 +60,9 @@ unsafe extern "C" fn err_clone(
     p: *const MongoExtensionStatus,
     out: *mut *mut MongoExtensionStatus,
 ) -> *mut MongoExtensionStatus {
+    if out.is_null() {
+        return new_error_status(-1, "null clone target");
+    }
     let this = &*p.cast::<OwnedErrorStatus>();
     *out = new_error_status(this.code, this.reason.to_string_lossy());
     status_ok()
@@ -106,17 +108,57 @@ unsafe extern "C" fn ok_get_reason(_p: *const MongoExtensionStatus) -> MongoExte
 unsafe extern "C" fn ok_set_code(_p: *mut MongoExtensionStatus, _c: i32) {}
 
 unsafe extern "C" fn ok_set_reason(
-    p: *mut MongoExtensionStatus,
-    _r: MongoExtensionByteView,
+    _: *mut MongoExtensionStatus,
+    _: MongoExtensionByteView,
 ) -> *mut MongoExtensionStatus {
-    p
+    new_error_status(-1, "cannot change the shared OK status")
 }
 
 unsafe extern "C" fn ok_clone(
-    _p: *const MongoExtensionStatus,
-    _out: *mut *mut MongoExtensionStatus,
+    _: *const MongoExtensionStatus,
+    out: *mut *mut MongoExtensionStatus,
 ) -> *mut MongoExtensionStatus {
-    std::ptr::null_mut()
+    if out.is_null() {
+        return new_error_status(-1, "null clone target");
+    }
+    *out = status_ok();
+    status_ok()
+}
+
+// Preserve ownership of upstream errors so the caller can forward them unchanged.
+pub(crate) unsafe fn check_upstream(
+    st: *mut MongoExtensionStatus,
+) -> Result<(), *mut MongoExtensionStatus> {
+    if st.is_null() {
+        return Err(new_error_status(-1, "missing upstream status"));
+    }
+    let vt = &*(*st).vtable;
+    if (vt.get_code)(st) != MONGO_EXTENSION_STATUS_OK {
+        return Err(st);
+    }
+    (vt.destroy)(st);
+    Ok(())
+}
+
+pub(crate) unsafe fn consume(st: *mut MongoExtensionStatus) -> crate::ExtensionResult<()> {
+    if st.is_null() {
+        return Err(crate::ExtensionError::Runtime("missing host status".into()));
+    }
+    let vt = &*(*st).vtable;
+    let code = (vt.get_code)(st);
+    let result = if code == MONGO_EXTENSION_STATUS_OK {
+        Ok(())
+    } else {
+        let reason = (vt.get_reason)(st);
+        let reason = crate::byte_buf::bytes(&reason)
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .unwrap_or_else(|| "host callback failed".into());
+        Err(crate::ExtensionError::HostError { code, reason })
+    };
+    (vt.destroy)(st);
+    result
 }
 
 static OK_VTABLE: MongoExtensionStatusVTable = MongoExtensionStatusVTable {
@@ -209,6 +251,63 @@ mod tests {
             assert_eq!(code(copy), 42);
             assert_eq!(reason(copy), "boom");
             destroy(copy);
+        }
+    }
+
+    #[test]
+    fn clone_ok_populates_output() {
+        unsafe {
+            let mut out = std::ptr::null_mut();
+            let st = ok_clone(status_ok(), &mut out);
+            assert_eq!(code(st), 0);
+            assert_eq!(out, status_ok());
+            destroy(out);
+            destroy(st);
+        }
+    }
+    #[test]
+    fn ok_rejects_null_clone_target() {
+        unsafe {
+            let st = ok_clone(status_ok(), std::ptr::null_mut());
+            assert_ne!(code(st), 0);
+            destroy(st);
+        }
+    }
+    #[test]
+    fn error_rejects_null_clone_target() {
+        unsafe {
+            let e = new_error_status(1, "e");
+            let st = err_clone(e, std::ptr::null_mut());
+            assert_ne!(code(st), 0);
+            destroy(st);
+            destroy(e);
+        }
+    }
+    #[test]
+    fn ok_rejects_reason_changes() {
+        unsafe {
+            let st = ok_set_reason(status_ok(), view(b"bad"));
+            assert_ne!(code(st), 0);
+            destroy(st);
+            assert_eq!(code(status_ok()), 0);
+        }
+    }
+
+    #[test]
+    fn missing_upstream_status_fails_before_reading_output() {
+        unsafe {
+            let err = check_upstream(std::ptr::null_mut()).unwrap_err();
+            assert_ne!(code(err), MONGO_EXTENSION_STATUS_OK);
+            destroy(err);
+        }
+    }
+
+    #[test]
+    fn upstream_error_is_forwarded_intact() {
+        unsafe {
+            let st = new_error_status(123, "upstream");
+            assert_eq!(check_upstream(st), Err(st));
+            destroy(st);
         }
     }
 }

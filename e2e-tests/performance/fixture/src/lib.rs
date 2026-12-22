@@ -218,6 +218,7 @@ static SOURCE_OPS: extension_sdk_mongodb::SourceOps = extension_sdk_mongodb::Sou
     on_extension_initialized: None,
     static_properties_doc: source_properties,
     expand_inner: expand_erased,
+    hooks: extension_sdk_mongodb::planner::StageHooks::DEFAULT,
     merging_pipeline: None,
 };
 

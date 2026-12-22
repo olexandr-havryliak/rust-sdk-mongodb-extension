@@ -126,6 +126,23 @@ pub fn default_map_stage_static_properties() -> Document {
     StageProperties::default().to_document()
 }
 
+pub(crate) unsafe fn write_properties(
+    properties: fn() -> Document,
+    out: *mut *mut crate::sys::MongoExtensionByteBuf,
+) -> *mut crate::sys::MongoExtensionStatus {
+    *out = std::ptr::null_mut();
+    match crate::panics::ffi_boundary(|| crate::byte_buf::from_bson(&properties())) {
+        Some(Ok(buf)) => {
+            *out = buf;
+            crate::status::status_ok()
+        }
+        Some(Err(e)) => crate::ExtensionError::FailedToParse(e.to_string()).into_raw_status(),
+        None => {
+            crate::ExtensionError::Runtime("panic during stage properties".into()).into_raw_status()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -7,7 +7,7 @@
 //!
 //! Use [`export_source_stage!`](crate::export_source_stage) from the crate root.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
@@ -15,9 +15,10 @@ use bson::Document;
 
 use crate::byte_buf;
 use crate::error::ExtensionError;
-use crate::expansion::Expansion;
+use crate::expansion::{expanded_multi, expanded_single, Expansion};
 use crate::host;
-use crate::operation_metrics::SharedMetrics;
+
+use crate::operation_metrics::{exec_create_metrics, exec_explain};
 use crate::panics::ffi_boundary;
 use crate::stage_context::{CatalogContext, StageContext};
 use crate::stage_model::StagePlan;
@@ -27,19 +28,17 @@ use crate::status;
 use crate::sys::{
     MongoExtension, MongoExtensionAggStageAstNode, MongoExtensionAggStageAstNodeVTable,
     MongoExtensionAggStageDescriptor, MongoExtensionAggStageDescriptorVTable,
-    MongoExtensionAggStageNodeType, MongoExtensionAggStageParseNode,
-    MongoExtensionAggStageParseNodeVTable, MongoExtensionByteContainer,
-    MongoExtensionByteContainerBytes, MongoExtensionByteContainerType, MongoExtensionByteView,
-    MongoExtensionCatalogContext, MongoExtensionClientType, MongoExtensionDistributedPlanLogic,
-    MongoExtensionExecAggStage, MongoExtensionExecAggStageVTable, MongoExtensionExpandedArray,
-    MongoExtensionExpandedArrayContainer, MongoExtensionExpandedArrayContainerVTable,
-    MongoExtensionExpandedArrayElementUnion, MongoExtensionExplainVerbosity,
-    MongoExtensionFirstStageViewApplicationPolicy, MongoExtensionGetNextResult,
-    MongoExtensionGetNextResultCode, MongoExtensionLogicalAggStage,
-    MongoExtensionLogicalAggStageVTable, MongoExtensionOperationMetrics,
-    MongoExtensionPipelineDependencies, MongoExtensionPipelineRewriteContext,
-    MongoExtensionQueryExecutionContext, MongoExtensionStatus, MongoExtensionStreamType,
-    MongoExtensionVTable, MongoExtensionViewInfo,
+    MongoExtensionAggStageParseNode, MongoExtensionAggStageParseNodeVTable,
+    MongoExtensionByteContainer, MongoExtensionByteContainerBytes, MongoExtensionByteContainerType,
+    MongoExtensionByteView, MongoExtensionCatalogContext, MongoExtensionClientType,
+    MongoExtensionDistributedPlanLogic, MongoExtensionExecAggStage,
+    MongoExtensionExecAggStageVTable, MongoExtensionExpandedArrayContainer,
+    MongoExtensionExplainVerbosity, MongoExtensionFirstStageViewApplicationPolicy,
+    MongoExtensionGetNextResult, MongoExtensionGetNextResultCode, MongoExtensionLogicalAggStage,
+    MongoExtensionLogicalAggStageVTable, MongoExtensionPipelineDependencies,
+    MongoExtensionPipelineRewriteContext, MongoExtensionQueryExecutionContext,
+    MongoExtensionResolvedNamespace, MongoExtensionStatus, MongoExtensionStreamType,
+    MongoExtensionVTable,
 };
 use crate::version::{supports_selected_version, EXTENSION_API_VERSION};
 
@@ -69,6 +68,8 @@ pub struct SourceOps {
     pub expand_inner: fn(Document) -> crate::error::Result<Expansion>,
     /// Optional post-bind merger suffix; the SDK prepends a clone of this source.
     pub merging_pipeline: Option<MergingPipeline>,
+    /// Planner callbacks for this descriptor.
+    pub hooks: crate::planner::StageHooks,
 }
 
 fn name_view(ops: &SourceOps) -> MongoExtensionByteView {
@@ -81,6 +82,8 @@ fn name_view(ops: &SourceOps) -> MongoExtensionByteView {
 
 /// Implement this trait for a generator stage, then export it with [`export_source_stage!`](crate::export_source_stage).
 pub trait SourceStage: Sized + Send + 'static {
+    /// Optional query shape, dependency and rewrite callbacks.
+    const HOOKS: crate::planner::StageHooks = crate::planner::StageHooks::DEFAULT;
     /// Stage key including leading `$`, must match BSON (`{ $name: <args> }`).
     const NAME: &'static str;
     /// Parsed stage arguments (from the inner object of `{ Self::NAME: <args> }`).
@@ -158,14 +161,17 @@ unsafe extern "C" fn desc_parse(
     *out_parse = std::ptr::null_mut();
     let parsed = ffi_boundary(
         || -> crate::error::Result<*mut MongoExtensionAggStageParseNode> {
-            let bytes = std::slice::from_raw_parts(stage_bson.data, stage_bson.len as usize);
+            let bytes = crate::byte_buf::bytes(&stage_bson)?;
             let doc = Document::from_reader(bytes)
                 .map_err(|e| ExtensionError::FailedToParse(format!("parse bson: {e}")))?;
             let this = descriptor.cast::<DescriptorObj>();
             let g = (*this).ops;
-            let key = doc.keys().next().ok_or_else(|| {
-                ExtensionError::BadValue("stage document must have one field".into())
-            })?;
+            if doc.len() != 1 {
+                return Err(ExtensionError::BadValue(
+                    "stage document must have exactly one field".into(),
+                ));
+            }
+            let key = doc.keys().next().unwrap();
             if key != g.name {
                 return Err(ExtensionError::BadValue(format!(
                     "expected stage {}, got {key}",
@@ -243,26 +249,14 @@ unsafe extern "C" fn parse_get_query_shape(
     _ctx: *const crate::sys::MongoExtensionHostQueryShapeOpts,
     out: *mut *mut crate::sys::MongoExtensionByteBuf,
 ) -> *mut MongoExtensionStatus {
-    *out = std::ptr::null_mut();
-    let r = ffi_boundary(
-        || -> crate::error::Result<*mut crate::sys::MongoExtensionByteBuf> {
-            let this = p.cast::<ParseObj>();
-            let g = (*this).ops;
-            let args_bytes: &[u8] = unsafe { &(*this).args };
-            let args = Document::from_reader(args_bytes)
-                .map_err(|e| ExtensionError::FailedToParse(e.to_string()))?;
-            let d = bson::doc! { g.name: args };
-            byte_buf::from_bson(&d).map_err(|e| ExtensionError::FailedToParse(e.to_string()))
-        },
-    );
-    match r {
-        None => ExtensionError::Runtime("panic during get_query_shape".into()).into_raw_status(),
-        Some(Err(e)) => e.into_raw_status(),
-        Some(Ok(b)) => {
-            *out = b;
-            status::status_ok()
-        }
-    }
+    let this = p.cast::<ParseObj>();
+    crate::planner::shape(
+        (*this).ops.name,
+        &(*this).args,
+        (*this).ops.hooks,
+        _ctx,
+        out,
+    )
 }
 
 unsafe extern "C" fn parse_expand(
@@ -303,14 +297,14 @@ unsafe extern "C" fn parse_expand(
                     id_lookup,
                 } => {
                     let blobs = Expansion::pipeline_stage_arg_blobs(g.name, &[extension_stage])?;
-                    let extension_ast = Box::into_raw(Box::new(ast_alloc(
+                    let extension_ast = Box::new(ast_alloc(
                         blobs.into_iter().next().ok_or_else(|| {
                             ExtensionError::BadValue("missing extension stage".into())
                         })?,
                         g,
-                    )))
-                    .cast::<MongoExtensionAggStageAstNode>();
+                    ));
                     let id_lookup_ast = host::create_id_lookup_ast(&id_lookup)?;
+                    let extension_ast = Box::into_raw(extension_ast).cast();
                     let c = Box::new(expanded_multi(vec![extension_ast, id_lookup_ast]));
                     Ok(Box::into_raw(c).cast::<MongoExtensionExpandedArrayContainer>())
                 }
@@ -375,62 +369,6 @@ static PARSE_VTABLE: MongoExtensionAggStageParseNodeVTable =
         to_bson_for_log: parse_to_bson_for_log,
     };
 
-// --- Expanded array ---
-
-#[repr(C)]
-struct ExpandedSingle {
-    base: MongoExtensionExpandedArrayContainer,
-    ast: *mut MongoExtensionAggStageAstNode,
-    transferred: Cell<bool>,
-}
-
-fn expanded_single(ast: *mut MongoExtensionAggStageAstNode) -> ExpandedSingle {
-    ExpandedSingle {
-        base: MongoExtensionExpandedArrayContainer {
-            vtable: &EXPANDED_VTABLE,
-        },
-        ast,
-        transferred: Cell::new(false),
-    }
-}
-
-unsafe extern "C" fn exp_destroy(p: *mut MongoExtensionExpandedArrayContainer) {
-    if p.is_null() {
-        return;
-    }
-    let this = p.cast::<ExpandedSingle>();
-    if !(*this).transferred.get() && !(*this).ast.is_null() {
-        destroy_ast_via_vtable((*this).ast);
-    }
-    drop(Box::from_raw(this));
-}
-
-unsafe extern "C" fn exp_size(_: *const MongoExtensionExpandedArrayContainer) -> usize {
-    1
-}
-
-unsafe extern "C" fn exp_transfer(
-    p: *mut MongoExtensionExpandedArrayContainer,
-    arr: *mut MongoExtensionExpandedArray,
-) -> *mut MongoExtensionStatus {
-    let this = p.cast::<ExpandedSingle>();
-    if (*arr).size != 1 {
-        return ExtensionError::BadValue("expanded array size mismatch".into()).into_raw_status();
-    }
-    let el = (*arr).elements;
-    (*el).type_ = MongoExtensionAggStageNodeType::kAstNode;
-    (*el).parse_or_ast = MongoExtensionExpandedArrayElementUnion { ast: (*this).ast };
-    (*this).transferred.set(true);
-    status::status_ok()
-}
-
-static EXPANDED_VTABLE: MongoExtensionExpandedArrayContainerVTable =
-    MongoExtensionExpandedArrayContainerVTable {
-        destroy: exp_destroy,
-        size: exp_size,
-        transfer: exp_transfer,
-    };
-
 // --- AST ---
 
 #[repr(C)]
@@ -450,88 +388,10 @@ fn ast_alloc(args: Vec<u8>, ops: &'static SourceOps) -> AstObj {
     }
 }
 
-unsafe fn ast_destroy(p: *mut MongoExtensionAggStageAstNode) {
-    if p.is_null() {
-        return;
-    }
-    drop(Box::from_raw(p.cast::<AstObj>()));
-}
-
-unsafe fn destroy_ast_via_vtable(p: *mut MongoExtensionAggStageAstNode) {
-    if p.is_null() {
-        return;
-    }
-    let vt = (*p).vtable;
-    ((*vt).destroy)(p);
-}
-
-// --- Expanded array (multiple AST nodes; pipeline expansion) ---
-
-#[repr(C)]
-struct ExpandedMulti {
-    base: MongoExtensionExpandedArrayContainer,
-    asts: Vec<*mut MongoExtensionAggStageAstNode>,
-    transferred: Cell<bool>,
-}
-
-unsafe extern "C" fn exp_multi_destroy(p: *mut MongoExtensionExpandedArrayContainer) {
-    if p.is_null() {
-        return;
-    }
-    let this = p.cast::<ExpandedMulti>();
-    if !(*this).transferred.get() {
-        for ast in &(*this).asts {
-            if !ast.is_null() {
-                destroy_ast_via_vtable(*ast);
-            }
-        }
-    }
-    drop(Box::from_raw(this));
-}
-
-unsafe extern "C" fn exp_multi_size(p: *const MongoExtensionExpandedArrayContainer) -> usize {
-    let this = p.cast::<ExpandedMulti>();
-    (*this).asts.len()
-}
-
-unsafe extern "C" fn exp_multi_transfer(
-    p: *mut MongoExtensionExpandedArrayContainer,
-    arr: *mut MongoExtensionExpandedArray,
-) -> *mut MongoExtensionStatus {
-    let this = p.cast::<ExpandedMulti>();
-    let n = (*this).asts.len();
-    if (*arr).size != n {
-        return ExtensionError::BadValue("expanded array size mismatch".into()).into_raw_status();
-    }
-    let el = (*arr).elements;
-    for (i, ast) in (*this).asts.iter().enumerate() {
-        let slot = el.add(i);
-        (*slot).type_ = MongoExtensionAggStageNodeType::kAstNode;
-        (*slot).parse_or_ast = MongoExtensionExpandedArrayElementUnion { ast: *ast };
-    }
-    (*this).transferred.set(true);
-    status::status_ok()
-}
-
-static EXPANDED_MULTI_VTABLE: MongoExtensionExpandedArrayContainerVTable =
-    MongoExtensionExpandedArrayContainerVTable {
-        destroy: exp_multi_destroy,
-        size: exp_multi_size,
-        transfer: exp_multi_transfer,
-    };
-
-fn expanded_multi(asts: Vec<*mut MongoExtensionAggStageAstNode>) -> ExpandedMulti {
-    ExpandedMulti {
-        base: MongoExtensionExpandedArrayContainer {
-            vtable: &EXPANDED_MULTI_VTABLE,
-        },
-        asts,
-        transferred: Cell::new(false),
-    }
-}
-
 unsafe extern "C" fn ast_ext_destroy(p: *mut MongoExtensionAggStageAstNode) {
-    ast_destroy(p);
+    if !p.is_null() {
+        drop(Box::from_raw(p.cast::<AstObj>()));
+    }
 }
 
 unsafe extern "C" fn ast_get_name(
@@ -546,17 +406,7 @@ unsafe extern "C" fn ast_get_properties(
     out: *mut *mut crate::sys::MongoExtensionByteBuf,
 ) -> *mut MongoExtensionStatus {
     let this = p.cast::<AstObj>();
-    let doc = ((*this).ops.static_properties_doc)();
-    match byte_buf::from_bson(&doc) {
-        Ok(b) => {
-            *out = b;
-            status::status_ok()
-        }
-        Err(e) => {
-            *out = std::ptr::null_mut();
-            ExtensionError::FailedToParse(e.to_string()).into_raw_status()
-        }
-    }
+    crate::stage_properties::write_properties((*this).ops.static_properties_doc, out)
 }
 
 unsafe extern "C" fn ast_bind(
@@ -596,7 +446,7 @@ unsafe extern "C" fn ast_view_policy(
 
 unsafe extern "C" fn ast_bind_view(
     _: *mut MongoExtensionAggStageAstNode,
-    _: *const MongoExtensionViewInfo,
+    _: *const MongoExtensionResolvedNamespace,
 ) -> *mut MongoExtensionStatus {
     status::status_ok()
 }
@@ -605,10 +455,10 @@ static AST_VTABLE: MongoExtensionAggStageAstNodeVTable = MongoExtensionAggStageA
     destroy: ast_ext_destroy,
     get_name: ast_get_name,
     get_properties: ast_get_properties,
-    bind: ast_bind,
+    promote: ast_bind,
     clone: ast_clone,
     get_first_stage_view_application_policy: ast_view_policy,
-    bind_view_info: ast_bind_view,
+    bind_resolved_namespace: ast_bind_view,
 };
 
 // --- Logical ---
@@ -642,11 +492,11 @@ unsafe fn string_from_view(view: MongoExtensionByteView) -> Option<String> {
     if view.data.is_null() || view.len == 0 {
         return None;
     }
-    let bytes = std::slice::from_raw_parts(view.data, view.len as usize);
+    let bytes = byte_buf::bytes(&view).ok()?;
     Some(String::from_utf8_lossy(bytes).into_owned())
 }
 
-unsafe fn catalog_context_from_raw(
+pub(crate) unsafe fn catalog_context_from_raw(
     ctx: *const MongoExtensionCatalogContext,
 ) -> Option<CatalogContext> {
     if ctx.is_null() {
@@ -655,6 +505,8 @@ unsafe fn catalog_context_from_raw(
     let db = string_from_view((*ctx).namespace_string.database_name)?;
     let coll = string_from_view((*ctx).namespace_string.collection_name)?;
     Some(CatalogContext {
+        shard_id: string_from_view((*ctx).shard_id),
+        will_be_merged: (*ctx).will_be_merged != 0,
         database_name: db,
         collection_name: coll,
         uuid: string_from_view((*ctx).uuid_string),
@@ -794,23 +646,25 @@ unsafe extern "C" fn log_vec_limit(
 }
 
 unsafe extern "C" fn log_rewrite_precondition(
-    _: *const MongoExtensionLogicalAggStage,
-    _: MongoExtensionByteView,
-    _: *const MongoExtensionPipelineRewriteContext,
+    p: *const MongoExtensionLogicalAggStage,
+    name: MongoExtensionByteView,
+    ctx: *const MongoExtensionPipelineRewriteContext,
     result: *mut bool,
 ) -> *mut MongoExtensionStatus {
-    *result = false;
-    status::status_ok()
+    let this = p.cast::<LogicalObj>();
+    let hooks = (*this).ops.hooks;
+    crate::planner::precondition(&(*this).args, hooks, name, ctx, result)
 }
 
 unsafe extern "C" fn log_rewrite_transform(
-    _: *mut MongoExtensionLogicalAggStage,
-    _: MongoExtensionByteView,
-    _: *mut MongoExtensionPipelineRewriteContext,
+    p: *mut MongoExtensionLogicalAggStage,
+    name: MongoExtensionByteView,
+    ctx: *mut MongoExtensionPipelineRewriteContext,
     result: *mut bool,
 ) -> *mut MongoExtensionStatus {
-    *result = false;
-    status::status_ok()
+    let this = p.cast::<LogicalObj>();
+    let hooks = (*this).ops.hooks;
+    crate::planner::transform(&mut (*this).args, hooks, name, ctx, result)
 }
 
 unsafe extern "C" fn log_null_byte_buf(
@@ -822,10 +676,12 @@ unsafe extern "C" fn log_null_byte_buf(
 }
 
 unsafe extern "C" fn log_apply_suffix_deps(
-    _: *mut MongoExtensionLogicalAggStage,
-    _: *const MongoExtensionPipelineDependencies,
+    p: *mut MongoExtensionLogicalAggStage,
+    ctx: *const MongoExtensionPipelineDependencies,
 ) -> *mut MongoExtensionStatus {
-    status::status_ok()
+    let this = p.cast::<LogicalObj>();
+    let hooks = (*this).ops.hooks;
+    crate::planner::apply_dependencies(&mut (*this).args, hooks, ctx)
 }
 
 unsafe extern "C" fn log_skip_stream(
@@ -892,9 +748,6 @@ struct ExecObj {
     generator_done: Cell<bool>,
     /// See [`MODE_INIT`] / [`MODE_PASSTHROUGH`] / [`MODE_GENERATOR`].
     mode: Cell<u8>,
-    saw_upstream_advanced: Cell<bool>,
-    /// Stage handle to the metrics document of the host-owned object from [`exec_create_metrics`].
-    metrics: RefCell<Option<SharedMetrics>>,
 }
 
 fn exec_alloc(args: Vec<u8>, catalog: Option<CatalogContext>, ops: &'static SourceOps) -> ExecObj {
@@ -909,8 +762,6 @@ fn exec_alloc(args: Vec<u8>, catalog: Option<CatalogContext>, ops: &'static Sour
         state: std::ptr::null_mut(),
         generator_done: Cell::new(false),
         mode: Cell::new(MODE_INIT),
-        saw_upstream_advanced: Cell::new(false),
-        metrics: RefCell::new(None),
     }
 }
 
@@ -918,12 +769,16 @@ unsafe extern "C" fn exec_destroy(p: *mut MongoExtensionExecAggStage) {
     if p.is_null() {
         return;
     }
-    let this = p.cast::<ExecObj>();
-    let ops = (*this).ops;
-    if !(*this).state.is_null() {
-        (ops.drop_state)((*this).state);
+    let mut exec = Box::from_raw(p.cast::<ExecObj>());
+    let _ = ffi_boundary(|| release_state(&mut exec));
+}
+
+unsafe fn release_state(exec: &mut ExecObj) {
+    // Detach first so a panicking destructor cannot leave a dangling cursor.
+    let state = std::mem::replace(&mut exec.state, std::ptr::null_mut());
+    if !state.is_null() {
+        (exec.ops.drop_state)(state);
     }
-    drop(Box::from_raw(this));
 }
 
 unsafe extern "C" fn exec_get_next(
@@ -950,44 +805,22 @@ unsafe extern "C" fn exec_get_next(
         }
     }
 
-    // Passthrough: upstream produced at least one row — keep forwarding.
-    if (*this).mode.get() == MODE_PASSTHROUGH && !src.is_null() {
+    if (*this).mode.get() != MODE_GENERATOR && !src.is_null() {
         let vt = (*src).vtable;
         let st = ((*vt).get_next)(src, ctx, res);
-        if !st.is_null() {
-            let svt = (*st).vtable;
-            let code = ((*svt).get_code)(st);
-            if code != crate::sys::MONGO_EXTENSION_STATUS_OK {
-                return st;
-            }
-            ((*svt).destroy)(st);
+        if let Err(st) = status::check_upstream(st) {
+            return st;
         }
-        return status::status_ok();
-    }
-
-    if (*this).mode.get() == MODE_INIT && !src.is_null() {
-        let vt = (*src).vtable;
-        let st = ((*vt).get_next)(src, ctx, res);
-        if !st.is_null() {
-            let svt = (*st).vtable;
-            let code = ((*svt).get_code)(st);
-            if code != crate::sys::MONGO_EXTENSION_STATUS_OK {
-                return st;
-            }
-            ((*svt).destroy)(st);
-        }
-        if (*res).code == MongoExtensionGetNextResultCode::kAdvanced {
-            (*this).saw_upstream_advanced.set(true);
-            (*this).mode.set(MODE_PASSTHROUGH);
+        if (*this).mode.get() == MODE_PASSTHROUGH {
             return status::status_ok();
         }
-        if (*res).code == MongoExtensionGetNextResultCode::kEOF
-            && !(*this).saw_upstream_advanced.get()
-        {
-            (*this).mode.set(MODE_GENERATOR);
-            // Fall through to generator using stage args (empty collection / no rows).
-        } else {
-            return status::status_ok();
+        match (*res).code {
+            MongoExtensionGetNextResultCode::kAdvanced => {
+                (*this).mode.set(MODE_PASSTHROUGH);
+                return status::status_ok();
+            }
+            MongoExtensionGetNextResultCode::kPauseExecution => return status::status_ok(),
+            MongoExtensionGetNextResultCode::kEOF => (*this).mode.set(MODE_GENERATOR),
         }
     }
 
@@ -1006,24 +839,18 @@ unsafe extern "C" fn exec_get_next(
 
     let ops = (*this).ops;
     let gen = ffi_boundary(|| -> crate::error::Result<()> {
-        let args_doc = Document::from_reader(std::io::Cursor::new(&(*this).args))
-            .map_err(|e| ExtensionError::FailedToParse(e.to_string()))?;
+        let mut sctx = StageContext::for_exec(&ctx, p, (*this).catalog.as_ref())?;
         if (*this).state.is_null() {
-            let mut sctx = StageContext::new();
-            sctx.bind_catalog((*this).catalog.clone());
+            let args_doc = Document::from_reader((*this).args.as_slice())
+                .map_err(|e| ExtensionError::FailedToParse(e.to_string()))?;
             let st = (ops.open_from_doc)(args_doc, &mut sctx)?;
             (*this).state = st;
         }
-        let mut sctx = StageContext::new();
-        sctx.bind_catalog((*this).catalog.clone());
-        sctx.bind_execution(ctx, (*this).metrics.borrow().clone());
         let out = (ops.next)((*this).state, &mut sctx)?;
-        sctx.unbind_execution();
         match out {
             Next::Eof => {
-                (ops.drop_state)((*this).state);
-                (*this).state = std::ptr::null_mut();
                 (*this).generator_done.set(true);
+                release_state(&mut *this);
                 unsafe {
                     (*res).code = MongoExtensionGetNextResultCode::kEOF;
                     (*res).result_document = MongoExtensionByteContainer {
@@ -1037,21 +864,21 @@ unsafe extern "C" fn exec_get_next(
                 }
             }
             Next::Advanced { document, metadata } => {
-                let raw = byte_buf::from_bson(&document)
-                    .map_err(|e| ExtensionError::FailedToParse(e.to_string()))?;
-                let meta_container = match metadata {
-                    None => MongoExtensionByteContainer {
-                        type_: MongoExtensionByteContainerType::kByteView,
-                        bytes: MongoExtensionByteContainerBytes { view: empty_view() },
+                // Keep both payloads owned by Rust until all serialization succeeds.
+                let encode = |doc: &Document| {
+                    bson::to_vec(doc).map_err(|e| ExtensionError::FailedToParse(e.to_string()))
+                };
+                let bytes = encode(&document)?;
+                let meta = metadata.as_ref().map(encode).transpose()?;
+                let raw = byte_buf::into_raw_byte_buf(bytes);
+                let meta_container = match meta {
+                    None => crate::map_transform::empty_byte_container(),
+                    Some(bytes) => MongoExtensionByteContainer {
+                        type_: MongoExtensionByteContainerType::kByteBuf,
+                        bytes: MongoExtensionByteContainerBytes {
+                            buf: byte_buf::into_raw_byte_buf(bytes),
+                        },
                     },
-                    Some(meta_doc) => {
-                        let mbuf = byte_buf::from_bson(&meta_doc)
-                            .map_err(|e| ExtensionError::FailedToParse(e.to_string()))?;
-                        MongoExtensionByteContainer {
-                            type_: MongoExtensionByteContainerType::kByteBuf,
-                            bytes: MongoExtensionByteContainerBytes { buf: mbuf },
-                        }
-                    }
                 };
                 unsafe {
                     (*res).code = MongoExtensionGetNextResultCode::kAdvanced;
@@ -1079,17 +906,6 @@ unsafe extern "C" fn exec_get_name(p: *const MongoExtensionExecAggStage) -> Mong
     name_view((*this).ops)
 }
 
-unsafe extern "C" fn exec_create_metrics(
-    exec: *const MongoExtensionExecAggStage,
-    out: *mut *mut MongoExtensionOperationMetrics,
-) -> *mut MongoExtensionStatus {
-    let this = exec.cast::<ExecObj>();
-    let (m, doc) = crate::operation_metrics::alloc_sdk_operation_metrics();
-    *(*this).metrics.borrow_mut() = Some(doc);
-    *out = m;
-    status::status_ok()
-}
-
 unsafe extern "C" fn exec_set_source(
     p: *mut MongoExtensionExecAggStage,
     src: *mut MongoExtensionExecAggStage,
@@ -1099,35 +915,14 @@ unsafe extern "C" fn exec_set_source(
     status::status_ok()
 }
 
-unsafe extern "C" fn exec_open(_: *mut MongoExtensionExecAggStage) -> *mut MongoExtensionStatus {
-    status::status_ok()
-}
-
-unsafe extern "C" fn exec_reopen(_: *mut MongoExtensionExecAggStage) -> *mut MongoExtensionStatus {
-    status::status_ok()
-}
-
-unsafe extern "C" fn exec_close(_: *mut MongoExtensionExecAggStage) -> *mut MongoExtensionStatus {
-    status::status_ok()
-}
-
-unsafe extern "C" fn exec_explain(
-    _: *const MongoExtensionExecAggStage,
-    _: *mut MongoExtensionQueryExecutionContext,
-    _: MongoExtensionExplainVerbosity,
-    out: *mut *mut crate::sys::MongoExtensionByteBuf,
-) -> *mut MongoExtensionStatus {
-    let empty = bson::Document::new();
-    match byte_buf::from_bson(&empty) {
-        Ok(b) => {
-            *out = b;
-            status::status_ok()
-        }
-        Err(e) => {
-            *out = std::ptr::null_mut();
-            ExtensionError::FailedToParse(e.to_string()).into_raw_status()
-        }
+unsafe extern "C" fn exec_reset(p: *mut MongoExtensionExecAggStage) -> *mut MongoExtensionStatus {
+    let exec = &mut *p.cast::<ExecObj>();
+    exec.mode.set(MODE_INIT);
+    exec.generator_done.set(false);
+    if ffi_boundary(|| release_state(exec)).is_none() {
+        return ExtensionError::Runtime("panic during source cleanup".into()).into_raw_status();
     }
+    status::status_ok()
 }
 
 static EXEC_VTABLE: MongoExtensionExecAggStageVTable = MongoExtensionExecAggStageVTable {
@@ -1136,9 +931,9 @@ static EXEC_VTABLE: MongoExtensionExecAggStageVTable = MongoExtensionExecAggStag
     get_name: exec_get_name,
     create_metrics: exec_create_metrics,
     set_source: exec_set_source,
-    open: exec_open,
-    reopen: exec_reopen,
-    close: exec_close,
+    open: exec_reset,
+    reopen: exec_reset,
+    close: exec_reset,
     explain: exec_explain,
 };
 
@@ -1169,21 +964,11 @@ unsafe extern "C" fn ext_init(
             if let Some(init) = descriptor.ops.on_extension_initialized {
                 unsafe { init(portal)? };
             }
-            let st = host::register_stage_descriptor(portal, std::ptr::addr_of!(descriptor.base));
-            if st.is_null() {
-                return Err(ExtensionError::Runtime(
-                    "null status from register_stage_descriptor".into(),
-                ));
-            }
-            let vt = (*st).vtable;
-            let code = ((*vt).get_code)(st);
-            ((*vt).destroy)(st);
-            if code != crate::sys::MONGO_EXTENSION_STATUS_OK {
-                return Err(ExtensionError::Runtime(format!(
-                    "register_stage_descriptor failed for {}",
-                    descriptor.ops.name
-                )));
-            }
+            descriptor.ops.hooks.register(
+                portal,
+                descriptor.ops.name,
+                std::ptr::addr_of!(descriptor.base),
+            )?;
         }
         Ok(())
     });
@@ -1278,6 +1063,7 @@ pub unsafe fn get_multi_source_extension_impl(
 #[cfg(test)]
 mod catalog_tests {
     use super::*;
+    use crate::sys::MongoExtensionOperationMetrics;
     use crate::sys::{MongoExtensionNamespaceString, MONGO_EXTENSION_STATUS_OK};
     use bson::doc;
     use std::cell::RefCell;
@@ -1330,6 +1116,7 @@ mod catalog_tests {
         on_extension_initialized: None,
         static_properties_doc: properties,
         expand_inner: expand,
+        hooks: crate::planner::StageHooks::DEFAULT,
         merging_pipeline: None,
     };
 
@@ -1365,6 +1152,8 @@ mod catalog_tests {
             uuid_string: view(uuid),
             in_router: router,
             verbosity: MongoExtensionExplainVerbosity::kQueryPlanner,
+            shard_id: view(b""),
+            will_be_merged: 0,
         }
     }
 
@@ -1430,6 +1219,8 @@ mod catalog_tests {
     fn explicit_generator_ignores_nonempty_upstream_on_router_and_replica_set() {
         for in_router in [false, true] {
             let catalog = CatalogContext {
+                shard_id: None,
+                will_be_merged: false,
                 database_name: "shop".into(),
                 collection_name: "products".into(),
                 uuid: None,
@@ -1464,6 +1255,8 @@ mod catalog_tests {
             let args = bson::to_vec(&doc! {}).unwrap();
             let upstream = Box::into_raw(Box::new(exec_alloc(args.clone(), None, &OPS))).cast();
             let catalog = CatalogContext {
+                shard_id: None,
+                will_be_merged: false,
                 database_name: "shop".into(),
                 collection_name: "products".into(),
                 uuid: None,
@@ -1494,6 +1287,8 @@ mod catalog_tests {
     #[test]
     fn explicit_generator_does_not_read_upstream_errors() {
         let catalog = CatalogContext {
+            shard_id: None,
+            will_be_merged: false,
             database_name: "shop".into(),
             collection_name: "products".into(),
             uuid: None,
@@ -1534,6 +1329,8 @@ mod catalog_tests {
     #[test]
     fn input_requiring_source_keeps_generator_fallback_after_empty_upstream() {
         let catalog = CatalogContext {
+            shard_id: None,
+            will_be_merged: false,
             database_name: "shop".into(),
             collection_name: "products".into(),
             uuid: None,
@@ -1609,12 +1406,10 @@ mod catalog_tests {
     fn host_owned_metrics_outlive_exec_stage() {
         unsafe {
             let exec = metrics_exec();
-            let mut metrics = std::ptr::null_mut();
-            assert_ok(exec_create_metrics(exec, &mut metrics));
-            pull_and_release(exec);
+            let mut q = crate::operation_metrics::TestQuery::new(exec);
+            pull_query(exec, &mut q);
             exec_destroy(exec);
-            assert_eq!(serialized_metrics(metrics).get_i64("rows"), Ok(1));
-            ((*(*metrics).vtable).destroy)(metrics);
+            assert_eq!(serialized_metrics(q.metrics).get_i64("rows"), Ok(1));
         }
     }
 
@@ -1622,9 +1417,7 @@ mod catalog_tests {
     fn exec_stage_survives_host_destroying_metrics_first() {
         unsafe {
             let exec = metrics_exec();
-            let mut metrics = std::ptr::null_mut();
-            assert_ok(exec_create_metrics(exec, &mut metrics));
-            ((*(*metrics).vtable).destroy)(metrics);
+            drop(crate::operation_metrics::TestQuery::new(exec));
             pull_and_release(exec);
             pull_and_release(exec);
             exec_destroy(exec);
@@ -1721,6 +1514,8 @@ mod catalog_tests {
     fn bound_router_returns_merger_plan_with_owned_source_clone() {
         unsafe {
             let catalog = CatalogContext {
+                shard_id: None,
+                will_be_merged: false,
                 database_name: "shop".into(),
                 collection_name: "products".into(),
                 uuid: None,
@@ -1788,6 +1583,8 @@ mod catalog_tests {
 
     unsafe fn make_merger_plan() -> *mut MongoExtensionDistributedPlanLogic {
         let catalog = CatalogContext {
+            shard_id: None,
+            will_be_merged: false,
             database_name: "shop".into(),
             collection_name: "products".into(),
             uuid: None,
@@ -1917,6 +1714,8 @@ mod catalog_tests {
         for catalog in [
             None,
             Some(CatalogContext {
+                shard_id: None,
+                will_be_merged: false,
                 database_name: "shop".into(),
                 collection_name: "products".into(),
                 uuid: None,
@@ -1936,6 +1735,506 @@ mod catalog_tests {
                 assert!(plan.is_null());
                 log_destroy(logical);
             }
+        }
+    }
+
+    #[test]
+    fn reopen_restarts_after_eof() {
+        unsafe {
+            let exec = compile(std::ptr::null());
+            for _ in 0..3 {
+                pull_and_release(exec);
+            }
+            assert_ok(((*(*exec).vtable).reopen)(exec));
+            run(exec);
+        }
+    }
+
+    #[test]
+    fn reopen_restarts_partial_source() {
+        unsafe {
+            let exec = compile(std::ptr::null());
+            pull_and_release(exec);
+            assert_ok(((*(*exec).vtable).reopen)(exec));
+            run(exec);
+        }
+    }
+
+    #[test]
+    fn close_releases_state_and_is_idempotent() {
+        unsafe {
+            let exec = compile(std::ptr::null());
+            pull_and_release(exec);
+            assert_ok(((*(*exec).vtable).close)(exec));
+            assert_ok(((*(*exec).vtable).close)(exec));
+            let released = (*exec.cast::<ExecObj>()).state.is_null();
+            exec_destroy(exec);
+            assert!(released);
+        }
+    }
+
+    unsafe fn panic_drop(p: *mut c_void) {
+        drop_state(p);
+        panic!("drop failed");
+    }
+    static DROP_OPS: SourceOps = SourceOps {
+        drop_state: panic_drop,
+        ..OPS
+    };
+
+    #[test]
+    fn eof_drop_panic_detaches_state() {
+        unsafe {
+            let exec = Box::into_raw(Box::new(exec_alloc(
+                bson::to_vec(&doc! {}).unwrap(),
+                None,
+                &DROP_OPS,
+            )))
+            .cast();
+            pull_and_release(exec);
+            pull_and_release(exec);
+            let mut out = std::mem::MaybeUninit::uninit();
+            assert_error(exec_get_next(exec, std::ptr::null_mut(), out.as_mut_ptr()));
+            assert!((*exec.cast::<ExecObj>()).state.is_null());
+            exec_destroy(exec);
+        }
+    }
+
+    #[test]
+    fn planner_properties_panic_returns_error() {
+        unsafe {
+            let ast = Box::into_raw(Box::new(ast_alloc(Vec::new(), &PANIC_PROPERTIES_OPS))).cast();
+            let mut out = std::ptr::null_mut();
+            assert_error(ast_get_properties(ast, &mut out));
+            assert!(out.is_null());
+            ast_ext_destroy(ast);
+        }
+    }
+
+    #[test]
+    fn source_rejects_extra_fields() {
+        unsafe {
+            reject_source_bytes(&bson::to_vec(&doc! {"$catalogProbe": {}, "extra": {}}).unwrap())
+        }
+    }
+
+    #[test]
+    fn close_panic_releases_only_once() {
+        unsafe {
+            let exec = Box::into_raw(Box::new(exec_alloc(
+                bson::to_vec(&doc! {}).unwrap(),
+                None,
+                &DROP_OPS,
+            )))
+            .cast();
+            pull_and_release(exec);
+            assert_error(((*(*exec).vtable).close)(exec));
+            assert_ok(((*(*exec).vtable).close)(exec));
+            exec_destroy(exec);
+        }
+    }
+    #[test]
+    fn destroy_contains_state_panic() {
+        unsafe {
+            let exec = Box::into_raw(Box::new(exec_alloc(
+                bson::to_vec(&doc! {}).unwrap(),
+                None,
+                &DROP_OPS,
+            )))
+            .cast();
+            pull_and_release(exec);
+            exec_destroy(exec);
+        }
+    }
+    #[test]
+    fn lookup_failure_returns_no_expansion() {
+        static LOOKUP: SourceOps = SourceOps {
+            expand_inner: |_| {
+                Ok(Expansion::WithHostIdLookup {
+                    extension_stage: doc! {"$catalogProbe":{}},
+                    id_lookup: doc! {"$_internalSearchIdLookup":{}},
+                })
+            },
+            ..OPS
+        };
+        unsafe {
+            let parse = Box::into_raw(Box::new(parse_alloc(
+                bson::to_vec(&doc! {}).unwrap(),
+                &LOOKUP,
+            )))
+            .cast();
+            let mut out = std::ptr::null_mut();
+            assert_error(parse_expand(parse, &mut out));
+            assert!(out.is_null());
+            parse_destroy(parse);
+        }
+    }
+    #[test]
+    fn invalid_metadata_fails_without_publishing_buffers() {
+        static INVALID: SourceOps = SourceOps {
+            next: |_, _| {
+                Ok(Next::Advanced {
+                    document: doc! {"x":1},
+                    metadata: Some(doc! {"bad\0key":1}),
+                })
+            },
+            ..OPS
+        };
+        unsafe {
+            let exec = Box::into_raw(Box::new(exec_alloc(
+                bson::to_vec(&doc! {}).unwrap(),
+                None,
+                &INVALID,
+            )))
+            .cast();
+            let mut result = std::mem::MaybeUninit::uninit();
+            set_eof_empty(result.as_mut_ptr());
+            assert_error(exec_get_next(
+                exec,
+                std::ptr::null_mut(),
+                result.as_mut_ptr(),
+            ));
+            assert!(result.assume_init().code == MongoExtensionGetNextResultCode::kEOF);
+            exec_destroy(exec);
+        }
+    }
+
+    unsafe fn reject_source_bytes(bytes: &[u8]) {
+        let descriptor = DescriptorObj {
+            base: MongoExtensionAggStageDescriptor {
+                vtable: &DESCRIPTOR_VTABLE,
+            },
+            ops: &OPS,
+        };
+        let mut out = std::ptr::null_mut();
+        assert_error(desc_parse(
+            std::ptr::from_ref(&descriptor).cast(),
+            view(bytes),
+            &mut out,
+        ));
+        assert!(out.is_null());
+    }
+    #[test]
+    fn rejects_empty_stage_document() {
+        unsafe { reject_source_bytes(&bson::to_vec(&doc! {}).unwrap()) }
+    }
+    #[test]
+    fn rejects_wrong_source_name() {
+        unsafe { reject_source_bytes(&bson::to_vec(&doc! {"$other":{}}).unwrap()) }
+    }
+    #[test]
+    fn rejects_scalar_source_arguments() {
+        unsafe { reject_source_bytes(&bson::to_vec(&doc! {"$catalogProbe":3}).unwrap()) }
+    }
+    #[test]
+    fn rejects_truncated_source_document() {
+        let bytes = bson::to_vec(&doc! {"$catalogProbe":{}}).unwrap();
+        unsafe { reject_source_bytes(&bytes[..bytes.len() - 1]) }
+    }
+    #[test]
+    fn close_then_open_restarts_at_first_document() {
+        unsafe {
+            let exec = compile(std::ptr::null());
+            pull_and_release(exec);
+            let vt = &*(*exec).vtable;
+            assert_ok((vt.close)(exec));
+            assert_ok((vt.open)(exec));
+            run(exec);
+        }
+    }
+    #[test]
+    fn open_panic_returns_error_without_state() {
+        static PANIC_OPEN: SourceOps = SourceOps {
+            open_from_doc: |_, _| panic!("open failed"),
+            ..OPS
+        };
+        unsafe {
+            let exec = Box::into_raw(Box::new(exec_alloc(
+                bson::to_vec(&doc! {}).unwrap(),
+                None,
+                &PANIC_OPEN,
+            )))
+            .cast();
+            let mut out = std::mem::MaybeUninit::uninit();
+            assert_error(exec_get_next(exec, std::ptr::null_mut(), out.as_mut_ptr()));
+            assert!((*exec.cast::<ExecObj>()).state.is_null());
+            exec_destroy(exec);
+        }
+    }
+    #[test]
+    fn next_panic_allows_close() {
+        static PANIC_NEXT: SourceOps = SourceOps {
+            next: |_, _| panic!("next failed"),
+            ..OPS
+        };
+        unsafe {
+            let exec = Box::into_raw(Box::new(exec_alloc(
+                bson::to_vec(&doc! {}).unwrap(),
+                None,
+                &PANIC_NEXT,
+            )))
+            .cast();
+            let mut out = std::mem::MaybeUninit::uninit();
+            assert_error(exec_get_next(exec, std::ptr::null_mut(), out.as_mut_ptr()));
+            assert_ok(((*(*exec).vtable).close)(exec));
+            exec_destroy(exec);
+        }
+    }
+    unsafe fn reject_merger_suffix(suffix: Document) {
+        let logical = Box::into_raw(Box::new(logical_alloc(Vec::new(), None, &OPS))).cast();
+        let owned = crate::distributed_plan::OwnedStage::logical(logical);
+        assert!(crate::distributed_plan::build_merger(owned, vec![suffix], false).is_err());
+    }
+    #[test]
+    fn dpl_rejects_multiple_operators() {
+        unsafe { reject_merger_suffix(doc! {"$limit":2,"$skip":1}) }
+    }
+    #[test]
+    fn dpl_rejects_missing_operator_prefix() {
+        unsafe { reject_merger_suffix(doc! {"limit":2}) }
+    }
+    #[test]
+    fn dpl_releases_source_if_host_parse_is_unavailable() {
+        unsafe { reject_merger_suffix(doc! {"$limit":2}) }
+    }
+
+    unsafe fn expansion_fixture(n: usize) -> *mut MongoExtensionExpandedArrayContainer {
+        let nodes = (0..n)
+            .map(|_| Box::into_raw(Box::new(ast_alloc(vec![], &OPS))).cast())
+            .collect();
+        Box::into_raw(Box::new(expanded_multi(nodes))).cast()
+    }
+    unsafe fn transfer_once(n: usize) {
+        let p = expansion_fixture(n);
+        let vt = &*(*p).vtable;
+        let mut elements = Vec::<crate::sys::MongoExtensionExpandedArrayElement>::with_capacity(n);
+        let mut arr = crate::sys::MongoExtensionExpandedArray {
+            size: n,
+            elements: elements.as_mut_ptr(),
+        };
+        assert_ok((vt.transfer)(p, &mut arr));
+        elements.set_len(n);
+        assert_eq!((vt.size)(p), 0);
+        assert_error((vt.transfer)(p, &mut arr));
+        (vt.destroy)(p);
+        for el in elements {
+            ast_ext_destroy(el.parse_or_ast.ast);
+        }
+    }
+    #[test]
+    fn single_ast_transfers_once() {
+        unsafe { transfer_once(1) }
+    }
+    #[test]
+    fn multiple_asts_transfer_once() {
+        unsafe { transfer_once(2) }
+    }
+    #[test]
+    fn null_expansion_target_preserves_nodes() {
+        unsafe {
+            let p = expansion_fixture(1);
+            let vt = &*(*p).vtable;
+            assert_error((vt.transfer)(p, std::ptr::null_mut()));
+            assert_eq!((vt.size)(p), 1);
+            (vt.destroy)(p);
+        }
+    }
+    #[test]
+    fn null_expansion_elements_preserve_nodes() {
+        unsafe {
+            let p = expansion_fixture(2);
+            let vt = &*(*p).vtable;
+            let mut arr = crate::sys::MongoExtensionExpandedArray {
+                size: 2,
+                elements: std::ptr::null_mut(),
+            };
+            assert_error((vt.transfer)(p, &mut arr));
+            assert_eq!((vt.size)(p), 2);
+            (vt.destroy)(p);
+        }
+    }
+    #[test]
+    fn shard_context_owns_id() {
+        let mut raw = raw_catalog(b"db", b"coll", b"", 0);
+        let id = String::from("shard1");
+        raw.shard_id = view(id.as_bytes());
+        raw.will_be_merged = 1;
+        let catalog = unsafe { catalog_context_from_raw(&raw) }.unwrap();
+        drop(id);
+        assert_eq!(catalog.shard_id.as_deref(), Some("shard1"));
+        assert!(catalog.will_be_merged);
+    }
+    #[test]
+    fn standalone_has_no_shard() {
+        let raw = raw_catalog(b"db", b"coll", b"", 0);
+        let c = unsafe { catalog_context_from_raw(&raw) }.unwrap();
+        assert_eq!(c.shard_id, None);
+        assert!(!c.will_be_merged);
+    }
+    unsafe fn pull_query(
+        exec: *mut MongoExtensionExecAggStage,
+        q: &mut crate::operation_metrics::TestQuery,
+    ) {
+        let mut result = std::mem::MaybeUninit::uninit();
+        assert_ok(exec_get_next(exec, q.ptr(), result.as_mut_ptr()));
+        let result = result.assume_init();
+        assert!(result.code == MongoExtensionGetNextResultCode::kAdvanced);
+        let buf = result.result_document.bytes.buf;
+        ((*(*buf).vtable).destroy)(buf);
+    }
+    #[test]
+    fn get_more_uses_new_operation_metrics() {
+        unsafe {
+            let exec = metrics_exec();
+            let mut first = crate::operation_metrics::TestQuery::new(exec);
+            let mut second = crate::operation_metrics::TestQuery::new(exec);
+            pull_query(exec, &mut first);
+            pull_query(exec, &mut second);
+            assert_eq!(serialized_metrics(first.metrics), doc! {"rows":1i64});
+            assert_eq!(serialized_metrics(second.metrics), doc! {"rows":1i64});
+            exec_destroy(exec);
+        }
+    }
+    #[test]
+    fn stages_share_host_operation_metrics() {
+        unsafe {
+            let a = metrics_exec();
+            let b = metrics_exec();
+            let mut q = crate::operation_metrics::TestQuery::new(a);
+            pull_query(a, &mut q);
+            pull_query(b, &mut q);
+            assert_eq!(serialized_metrics(q.metrics), doc! {"rows":2i64});
+            exec_destroy(a);
+            exec_destroy(b);
+        }
+    }
+    #[test]
+    fn open_receives_execution_context() {
+        unsafe {
+            static OPEN: SourceOps = SourceOps {
+                open_from_doc: |args, ctx| {
+                    assert_eq!(ctx.deadline_timestamp_ms()?, Some(42));
+                    ctx.metrics().inc("opened", 1);
+                    open(args, ctx)
+                },
+                ..OPS
+            };
+            let exec = Box::into_raw(Box::new(exec_alloc(
+                bson::to_vec(&doc! {}).unwrap(),
+                None,
+                &OPEN,
+            )))
+            .cast();
+            let mut q = crate::operation_metrics::TestQuery::new(exec);
+            pull_query(exec, &mut q);
+            assert_eq!(serialized_metrics(q.metrics), doc! {"opened":1i64});
+            exec_destroy(exec);
+        }
+    }
+    #[test]
+    fn explain_reads_current_operation() {
+        unsafe {
+            let exec = metrics_exec();
+            let mut q = crate::operation_metrics::TestQuery::new(exec);
+            pull_query(exec, &mut q);
+            let mut out = std::ptr::null_mut();
+            assert_ok(((*(*exec).vtable).explain)(
+                exec,
+                q.ptr(),
+                MongoExtensionExplainVerbosity::kExecStats,
+                &mut out,
+            ));
+            assert_eq!(
+                crate::byte_buf::take_document(out).unwrap(),
+                doc! {"rows":1i64}
+            );
+            exec_destroy(exec);
+        }
+    }
+
+    #[test]
+    fn planner_edits_survive_logical_clone_and_reach_open() {
+        use crate::planner::{RewriteRule, RuleKind, StageHooks};
+        static PLANNED: SourceOps = SourceOps {
+            hooks: StageHooks {
+                dependencies: Some(|args, _| {
+                    args.insert("required", true);
+                    Ok(())
+                }),
+                rules: &[RewriteRule {
+                    name: "start",
+                    kind: RuleKind::InPlace,
+                    precondition: |args, _| {
+                        Ok(args.get_bool("required") == Ok(true) && !args.contains_key("start"))
+                    },
+                    transform: |args, _| {
+                        args.insert("start", 1);
+                        Ok(true)
+                    },
+                }],
+                ..StageHooks::DEFAULT
+            },
+            open_from_doc: |args, _| {
+                let first = args
+                    .get_i32("start")
+                    .map_err(|e| ExtensionError::BadValue(e.to_string()))?;
+                Ok(Box::into_raw(Box::new(first)).cast())
+            },
+            ..OPS
+        };
+        unsafe {
+            let logical = Box::into_raw(Box::new(logical_alloc(
+                bson::to_vec(&doc! {}).unwrap(),
+                None,
+                &PLANNED,
+            )))
+            .cast::<MongoExtensionLogicalAggStage>();
+            let vt = &*(*logical).vtable;
+            let mut ctx = MongoExtensionPipelineRewriteContext {
+                vtable: std::ptr::null(),
+            };
+            let deps = MongoExtensionPipelineDependencies {
+                vtable: std::ptr::null(),
+            };
+            let name = view(b"start");
+            let mut result = true;
+            let eligible = vt.evaluate_pipeline_rewrite_rule_precondition;
+            assert_ok(eligible(logical, name, &ctx, &mut result));
+            assert!(!result);
+            assert_ok((vt.apply_pipeline_suffix_dependencies)(logical, &deps));
+            assert_ok(eligible(logical, name, &ctx, &mut result));
+            assert!(result);
+            assert_ok((vt.evaluate_pipeline_rewrite_rule_transform)(
+                logical,
+                name,
+                &mut ctx,
+                &mut result,
+            ));
+            assert!(result);
+            assert_ok(eligible(logical, name, &ctx, &mut result));
+            assert!(!result);
+            let mut clone = std::ptr::null_mut();
+            assert_ok((vt.clone)(logical, &mut clone));
+            (vt.destroy)(logical);
+            let mut exec = std::ptr::null_mut();
+            assert_ok((vt.compile)(clone, &mut exec));
+            (vt.destroy)(clone);
+            let mut row = std::mem::MaybeUninit::uninit();
+            assert_ok(exec_get_next(exec, std::ptr::null_mut(), row.as_mut_ptr()));
+            let first = row.assume_init();
+            assert!(first.code == MongoExtensionGetNextResultCode::kAdvanced);
+            assert!(matches!(
+                first.result_document.type_,
+                MongoExtensionByteContainerType::kByteBuf
+            ));
+            assert_eq!(
+                byte_buf::take_document(first.result_document.bytes.buf).unwrap(),
+                doc! {"sequence":1}
+            );
+            let mut row = std::mem::MaybeUninit::uninit();
+            assert_ok(exec_get_next(exec, std::ptr::null_mut(), row.as_mut_ptr()));
+            assert!(row.assume_init().code == MongoExtensionGetNextResultCode::kEOF);
+            exec_destroy(exec);
         }
     }
 }

@@ -77,6 +77,7 @@ static VECTOR_SEARCH_OPS: SourceOps = SourceOps {
     on_extension_initialized: None,
     static_properties_doc: vector_static_properties,
     expand_inner: vector_expand_inner,
+    hooks: extension_sdk_mongodb::planner::StageHooks::DEFAULT,
     merging_pipeline: None,
 };
 
@@ -172,6 +173,7 @@ mod tests {
             mark_idle_thread_block,
             create_host_agg_stage_parse_node,
             create_id_lookup,
+            create_document_results_and_metadata: None,
         }));
         let services = Box::leak(Box::new(MongoExtensionHostServices {
             vtable: services_vtable,

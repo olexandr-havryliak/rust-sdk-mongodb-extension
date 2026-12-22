@@ -81,6 +81,73 @@ impl Expansion {
     }
 }
 
+use crate::{status, sys::*};
+
+#[repr(C)]
+pub(crate) struct Expanded {
+    base: MongoExtensionExpandedArrayContainer,
+    nodes: Vec<*mut MongoExtensionAggStageAstNode>,
+}
+
+pub(crate) fn expanded_multi(nodes: Vec<*mut MongoExtensionAggStageAstNode>) -> Expanded {
+    Expanded {
+        base: MongoExtensionExpandedArrayContainer {
+            vtable: &EXPANDED_VTABLE,
+        },
+        nodes,
+    }
+}
+
+pub(crate) fn expanded_single(ast: *mut MongoExtensionAggStageAstNode) -> Expanded {
+    expanded_multi(vec![ast])
+}
+
+unsafe extern "C" fn destroy(p: *mut MongoExtensionExpandedArrayContainer) {
+    if p.is_null() {
+        return;
+    }
+    let container = Box::from_raw(p.cast::<Expanded>());
+    for node in container.nodes {
+        if !node.is_null() {
+            ((*(*node).vtable).destroy)(node);
+        }
+    }
+}
+
+unsafe extern "C" fn size(p: *const MongoExtensionExpandedArrayContainer) -> usize {
+    p.cast::<Expanded>().as_ref().map_or(0, |c| c.nodes.len())
+}
+
+unsafe extern "C" fn transfer(
+    p: *mut MongoExtensionExpandedArrayContainer,
+    out: *mut MongoExtensionExpandedArray,
+) -> *mut MongoExtensionStatus {
+    let (Some(c), Some(arr)) = (p.cast::<Expanded>().as_mut(), out.as_ref()) else {
+        return ExtensionError::BadValue("null expansion transfer argument".into())
+            .into_raw_status();
+    };
+    if c.nodes.is_empty() || arr.size != c.nodes.len() || arr.elements.is_null() {
+        return ExtensionError::BadValue("invalid or repeated expansion transfer".into())
+            .into_raw_status();
+    }
+    for (i, ast) in c.nodes.drain(..).enumerate() {
+        arr.elements
+            .add(i)
+            .write(MongoExtensionExpandedArrayElement {
+                type_: MongoExtensionAggStageNodeType::kAstNode,
+                parse_or_ast: MongoExtensionExpandedArrayElementUnion { ast },
+            });
+    }
+    status::status_ok()
+}
+
+static EXPANDED_VTABLE: MongoExtensionExpandedArrayContainerVTable =
+    MongoExtensionExpandedArrayContainerVTable {
+        destroy,
+        size,
+        transfer,
+    };
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,5 +185,16 @@ mod tests {
         let stages = expansion.stage_documents();
         assert_eq!(stages[0], doc! { "$x": { "query": "boots" } });
         assert_eq!(stages[1], doc! { "$_internalSearchIdLookup": {} });
+    }
+
+    #[test]
+    fn rejects_multi_operator_expansion() {
+        assert!(Expansion::pipeline_stage_arg_blobs("$x", &[doc! {"$x":{},"$y":{}}]).is_err());
+    }
+    #[test]
+    fn rejects_non_document_in_second_stage() {
+        assert!(
+            Expansion::pipeline_stage_arg_blobs("$x", &[doc! {"$x":{}}, doc! {"$x":1}]).is_err()
+        );
     }
 }

@@ -22,7 +22,7 @@ pub struct MongoExtensionAPIVersion {
 #[derive(Clone, Copy)]
 pub struct MongoExtensionAPIVersionVector {
     pub len: u64,
-    pub versions: *mut MongoExtensionAPIVersion,
+    pub versions: *const MongoExtensionAPIVersion,
 }
 
 #[repr(C)]
@@ -152,11 +152,9 @@ pub struct MongoExtensionLogger {
 #[repr(C)]
 pub struct MongoExtensionLoggerVTable {
     pub log: unsafe extern "C" fn(*const MongoExtensionLogMessage) -> *mut MongoExtensionStatus,
-    pub should_log: unsafe extern "C" fn(
-        MongoExtensionLogSeverity,
-        MongoExtensionLogType,
-        *mut bool,
-    ) -> *mut MongoExtensionStatus,
+    // The C host overloads severity with debug levels 1..=5, outside the Rust enum.
+    pub should_log:
+        unsafe extern "C" fn(u32, MongoExtensionLogType, *mut bool) -> *mut MongoExtensionStatus,
 }
 
 #[repr(u32)]
@@ -201,7 +199,7 @@ pub struct MongoExtensionNamespaceString {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct MongoExtensionViewInfo {
+pub struct MongoExtensionResolvedNamespace {
     pub view_namespace: MongoExtensionNamespaceString,
     pub view_pipeline_len: usize,
     pub view_pipeline: *const MongoExtensionByteView,
@@ -214,6 +212,8 @@ pub struct MongoExtensionCatalogContext {
     pub uuid_string: MongoExtensionByteView,
     pub in_router: u8,
     pub verbosity: MongoExtensionExplainVerbosity,
+    pub shard_id: MongoExtensionByteView,
+    pub will_be_merged: u8,
 }
 
 #[repr(u32)]
@@ -347,14 +347,73 @@ pub struct MongoExtensionQueryExecutionContext {
     pub vtable: *const MongoExtensionQueryExecutionContextVTable,
 }
 
+#[repr(u32)]
+#[derive(Clone, Copy)]
+pub enum MongoExtensionDocsNeededConstraintType {
+    kDocsNeededConstraintUnknown = 0,
+    kDocsNeededConstraintNeedAll = 1,
+    kDocsNeededConstraintDiscrete = 2,
+}
+#[repr(C)]
+pub struct MongoExtensionDocsNeededConstraint {
+    pub type_: MongoExtensionDocsNeededConstraintType,
+    pub value: u64,
+}
+#[repr(C)]
+pub struct MongoExtensionDocsNeededBounds {
+    pub min_bounds: MongoExtensionDocsNeededConstraint,
+    pub max_bounds: MongoExtensionDocsNeededConstraint,
+}
 #[repr(C)]
 pub struct MongoExtensionPipelineRewriteContext {
-    pub vtable: *const std::ffi::c_void,
+    pub vtable: *const MongoExtensionPipelineRewriteContextVTable,
 }
-
+#[repr(C)]
+pub struct MongoExtensionPipelineRewriteContextVTable {
+    pub get_nth_next_stage: unsafe extern "C" fn(
+        *const MongoExtensionPipelineRewriteContext,
+        usize,
+        *mut *mut MongoExtensionLogicalAggStage,
+    ) -> *mut MongoExtensionStatus,
+    pub erase_nth_next_stage: unsafe extern "C" fn(
+        *mut MongoExtensionPipelineRewriteContext,
+        usize,
+        *mut bool,
+    ) -> *mut MongoExtensionStatus,
+    pub has_at_least_n_next_stages: unsafe extern "C" fn(
+        *const MongoExtensionPipelineRewriteContext,
+        usize,
+        *mut bool,
+    ) -> *mut MongoExtensionStatus,
+    pub get_pipeline_suffix_bounds: unsafe extern "C" fn(
+        *const MongoExtensionPipelineRewriteContext,
+        *mut MongoExtensionDocsNeededBounds,
+    ) -> *mut MongoExtensionStatus,
+}
 #[repr(C)]
 pub struct MongoExtensionPipelineDependencies {
-    pub vtable: *const std::ffi::c_void,
+    pub vtable: *const MongoExtensionPipelineDependenciesVTable,
+}
+#[repr(C)]
+pub struct MongoExtensionPipelineDependenciesVTable {
+    pub needs_metadata: unsafe extern "C" fn(
+        *const MongoExtensionPipelineDependencies,
+        MongoExtensionByteView,
+        *mut bool,
+    ) -> *mut MongoExtensionStatus,
+    pub needs_variable: unsafe extern "C" fn(
+        *const MongoExtensionPipelineDependencies,
+        MongoExtensionByteView,
+        *mut bool,
+    ) -> *mut MongoExtensionStatus,
+    pub needs_whole_document: unsafe extern "C" fn(
+        *const MongoExtensionPipelineDependencies,
+        *mut bool,
+    ) -> *mut MongoExtensionStatus,
+    pub get_needed_fields: unsafe extern "C" fn(
+        *const MongoExtensionPipelineDependencies,
+        *mut *mut MongoExtensionByteBuf,
+    ) -> *mut MongoExtensionStatus,
 }
 
 #[repr(u8)]
@@ -407,6 +466,20 @@ pub struct MongoExtensionQueryExecutionContextVTable {
         *const MongoExtensionQueryExecutionContext,
         *mut i64,
     ) -> *mut MongoExtensionStatus,
+    pub get_host_metrics: Option<
+        unsafe extern "C" fn(
+            *const MongoExtensionQueryExecutionContext,
+            *const MongoExtensionByteView,
+            u64,
+            *mut *mut MongoExtensionByteBuf,
+        ) -> *mut MongoExtensionStatus,
+    >,
+    pub set_batch_size: Option<
+        unsafe extern "C" fn(
+            *const MongoExtensionQueryExecutionContext,
+            u64,
+        ) -> *mut MongoExtensionStatus,
+    >,
 }
 
 #[repr(C)]
@@ -553,7 +626,7 @@ pub struct MongoExtensionAggStageAstNodeVTable {
         *const MongoExtensionAggStageAstNode,
         *mut *mut MongoExtensionByteBuf,
     ) -> *mut MongoExtensionStatus,
-    pub bind: unsafe extern "C" fn(
+    pub promote: unsafe extern "C" fn(
         *const MongoExtensionAggStageAstNode,
         *const MongoExtensionCatalogContext,
         *mut *mut MongoExtensionLogicalAggStage,
@@ -567,9 +640,9 @@ pub struct MongoExtensionAggStageAstNodeVTable {
         *mut MongoExtensionFirstStageViewApplicationPolicy,
     )
         -> *mut MongoExtensionStatus,
-    pub bind_view_info: unsafe extern "C" fn(
+    pub bind_resolved_namespace: unsafe extern "C" fn(
         *mut MongoExtensionAggStageAstNode,
-        *const MongoExtensionViewInfo,
+        *const MongoExtensionResolvedNamespace,
     ) -> *mut MongoExtensionStatus,
 }
 
@@ -649,6 +722,15 @@ pub struct MongoExtensionHostServicesVTable {
         MongoExtensionByteView,
         *mut *mut MongoExtensionAggStageAstNode,
     ) -> *mut MongoExtensionStatus,
+    pub create_document_results_and_metadata: Option<
+        unsafe extern "C" fn(
+            MongoExtensionByteView,
+            Option<MongoExtensionDocResultsDPLCallback>,
+            *mut std::ffi::c_void,
+            Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
+            *mut *mut MongoExtensionAggStageAstNode,
+        ) -> *mut MongoExtensionStatus,
+    >,
 }
 
 #[repr(C)]
@@ -666,4 +748,11 @@ pub type get_mongo_extension_t = unsafe extern "C" fn(
     MongoExtensionAPIVersion,
     *const MongoExtensionHostServices,
     *mut *const MongoExtension,
+) -> *mut MongoExtensionStatus;
+
+pub type MongoExtensionDocResultsDPLCallback = unsafe extern "C" fn(
+    *mut std::ffi::c_void,
+    *mut MongoExtensionQueryExecutionContext,
+    *mut *mut MongoExtensionByteBuf,
+    *mut *mut MongoExtensionByteBuf,
 ) -> *mut MongoExtensionStatus;

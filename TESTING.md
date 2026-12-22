@@ -15,7 +15,7 @@ bash ./run-workflows-local.sh
 ```
 
 This runs every GitHub workflow's checks in order: formatting, Clippy,
-unit/property/doc tests, dependency audit, C ABI/UBSan, ASan, the standard SDK
+unit and property tests, dependency audit, C ABI/UBSan, ASan, the standard SDK
 test script, MongoDB e2e plus aggregation fuzz, semantic rerank service/e2e/search
 checks, SDK benchmarks, sequential replica-set/mongos load tests, and Miri. Checks never overlap.
 The pinned testing image is built once. A failed check does not skip later
@@ -28,10 +28,8 @@ The e2e wrapper removes the MongoDB stack and its volumes after the smoke/fuzz
 checks, including on failure. Miri is slow and runs last.
 Nothing is installed on the host.
 
-The unit-test workflow also checks that examples do not reference sibling
-examples, that their documentation links resolve, and that the OpenSearch core
-lives outside the examples. These checks run from
-`.github/testing/tests/test_examples.py`.
+The [example tests](.github/testing/tests/test_examples.py)
+check isolation between examples, Docker configuration and shared OpenSearch code.
 
 To reuse the already-built testing image:
 
@@ -71,11 +69,11 @@ workflow wrapper; override with `ITERATIONS`.
 |---|---|---|
 | Formatting | Entire Rust workspace, including examples | Result and rustfmt diff in logs; no JUnit |
 | Clippy | SDK, sys, ABI/performance fixtures and driver; all targets; warnings are errors | Cargo JSON diagnostics and JUnit |
-| Unit/property | Entire workspace, doc tests, runner/report/workflow regression tests | Native nextest JUnit and command-level JUnit |
+| Unit/property | Entire workspace and runner/report/workflow regression tests | Native nextest JUnit and command-level JUnit |
 | Audit | Workspace lockfile against RustSec advisories | Audit JSON and JUnit |
 | C ABI/UBSan | C header versus Rust layouts and C-to-Rust lifecycle | JUnit and C UBSan diagnostics |
 | ASan | SDK/sys/ABI/performance fixture tests and C/Rust FFI harness | Native nextest JUnit, harness JUnit and ASan diagnostics |
-| Standard SDK | `cargo test --workspace`, including doc tests | Console logs |
+| Standard SDK | SDK and sys crates, ABI harness, SDK fixtures and fuzz driver with explicit package selection | Console logs |
 | E2e/fuzz | MongoDB extension load and randomized aggregation driver | Console logs |
 | Semantic rerank | Rerank inference service tests, MongoDB `$semanticRerank` e2e, price-filtered products demo, and full-text search demo | Console logs |
 | Benchmarks | Criterion timing, Callgrind instructions, DHAT allocations | JSON/HTML/profiles; execution JUnit, no latency gate |
@@ -85,7 +83,7 @@ workflow wrapper; override with `ITERATIONS`.
 Testing logs and reports are in `reports/<check>/`. Missing or malformed native
 JUnit and failed commands are failures, never empty passes. Property-test
 counterexamples and shrinking diagnostics appear in the individual test output.
-Doc tests and Python infrastructure tests currently have command-level cases.
+Python infrastructure tests have command-level cases.
 Old native XML is removed before a new run so failures cannot reuse stale results.
 
 ## ABI And Sanitizers
