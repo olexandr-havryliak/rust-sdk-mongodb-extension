@@ -251,6 +251,7 @@ static OPS: SourceOps = SourceOps {
     on_extension_initialized: None,
     static_properties_doc: properties,
     expand_inner: expand,
+    hooks: extension_sdk_mongodb::planner::StageHooks::DEFAULT,
     merging_pipeline: Some(merging),
 };
 
@@ -337,6 +338,8 @@ mod tests {
     #[test]
     fn lookup_is_bound_to_router_collection_and_checks_full_key() {
         let catalog = CatalogContext {
+            shard_id: None,
+            will_be_merged: false,
             database_name: "shop".into(),
             collection_name: "items".into(),
             uuid: None,

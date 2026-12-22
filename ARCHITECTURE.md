@@ -101,13 +101,20 @@ Invalid BSON on the wire fails before your business logic runs, with a parse err
 
 - **Log** at info / warn / error / debug (no-ops if the logger is unavailable).
 - Read a cached **extension options** blob (manifest/config) when present.
-- Read **`catalog()`** in source `open` and every generator `next`, including EOF:
-  an owned namespace/UUID snapshot captured at AST bind, with `in_router` and
-  explain verbosity. Missing catalog information remains `None`.
-- Update **operation metrics** (counters and timings serialized for the host).
-- Query **deadlines** and call **`check_interrupt`** so long-running **`next`** / **`transform`** work can cooperate with kills and stepdowns.
+- Read `catalog()` during source, typed transform and window callbacks. The bind snapshot includes the namespace, UUID, router flag, explain verbosity, optional `shard_id` and `will_be_merged`.
+- Update `metrics()` and request host counters with `host_metrics(&["nreturned"])`. A stage name shares counters within an operation. Each `getMore` can use a new metrics object. Execution `explain` reads the current snapshot.
+- Read the deadline and call `check_interrupt()` during long-running work.
+- Set a positive batch size with `set_batch_size(n)` on a document results and metadata stream. The host rejects unsupported streams.
 
-Until the host binds query execution for a given **`get_next`**, some of these calls are deliberately **no-ops** or return **`None`**—see the type’s module documentation for the exact contract.
+The Rust SDK for MongoDB Extensions targets the MongoDB **v9.0.9** ABI. The API version number alone does not guarantee the presence of every vtable slot. A `StageContext<'_>` borrows host resources for one callback. A detached context has no deadline or writable counters and returns errors for host metrics and batch size requests.
+
+## Planner callbacks
+
+Set `SourceStage::HOOKS` or `TransformStage::HOOKS` using [StageHooks](extension-sdk-mongodb/src/planner.rs). Raw `SourceOps` initializers must supply `hooks: StageHooks::DEFAULT` or custom hooks.
+
+- The default query shape preserves top-level argument keys and serializes each value through the host literal policy. Provide a custom shape for identifiers, field paths or dynamic keys.
+- A dependency callback can adapt the inner arguments to the fields, variables and metadata used downstream. The SDK saves the changes on success.
+- Rewrite rules have unique names per stage. A successful transform returning true commits its arguments and can trigger reevaluation. Only reordering rules may erase following stages. Erasure takes effect immediately, so validate inputs before calling `erase`.
 
 ## Other contracts worth remembering
 
@@ -134,7 +141,7 @@ Typed arguments and errors also use **`ExtensionError`**, **`parse_args`**, and 
 
 ## Planner static properties (`get_properties`)
 
-The host calls the AST node’s **`get_properties`** to obtain BSON aligned with MongoDB’s **`MongoExtensionStaticProperties`** IDL (see upstream [`extension_agg_stage_static_properties.idl`](https://github.com/mongodb/mongo/blob/v9.0/src/mongo/db/extension/public/extension_agg_stage_static_properties.idl)). The SDK maps that to Rust types in **[`stage_properties`](extension-sdk-mongodb/src/stage_properties.rs)** and groups planner + execution in **[`stage_model::StagePlan`](extension-sdk-mongodb/src/stage_model.rs)**:
+The host calls the AST node’s **`get_properties`** to obtain BSON aligned with MongoDB’s **`MongoExtensionStaticProperties`** IDL (see upstream [`extension_agg_stage_static_properties.idl`](https://github.com/mongodb/mongo/blob/v9.0.9/src/mongo/db/extension/public/extension_agg_stage_static_properties.idl)). The SDK maps that to Rust types in **[`stage_properties`](extension-sdk-mongodb/src/stage_properties.rs)** and groups planner + execution in **[`stage_model::StagePlan`](extension-sdk-mongodb/src/stage_model.rs)**:
 
 - **`StreamType`** — **`Streaming`** or **`Blocking`** (host field **`streamType`**).
 - **`StagePosition`** — **`Anywhere`**, **`First`**, or **`Last`** (host field **`position`**; **`Anywhere`** maps to IDL **`none`**).

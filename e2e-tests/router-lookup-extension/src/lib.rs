@@ -96,6 +96,8 @@ mod tests {
 
     fn catalog() -> CatalogContext {
         CatalogContext {
+            shard_id: None,
+            will_be_merged: false,
             database_name: "shop".into(),
             collection_name: "products".into(),
             uuid: None,

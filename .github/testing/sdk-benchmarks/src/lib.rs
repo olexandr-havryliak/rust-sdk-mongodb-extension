@@ -118,24 +118,21 @@ unsafe fn release(c: MongoExtensionByteContainer) -> u64 {
 
 unsafe fn next_result(
     exec: *mut MongoExtensionExecAggStage,
+    query: *mut MongoExtensionQueryExecutionContext,
 ) -> Result<MongoExtensionGetNextResult, String> {
     let mut result = MongoExtensionGetNextResult {
         code: MongoExtensionGetNextResultCode::kEOF,
         result_document: empty(),
         result_metadata: empty(),
     };
-    check_status(((*(*exec).vtable).get_next)(
-        exec,
-        ptr::null_mut(),
-        &mut result,
-    ))?;
+    check_status(((*(*exec).vtable).get_next)(exec, query, &mut result))?;
     Ok(result)
 }
 
 pub type Row = (Document, Option<Document>);
 
 unsafe fn pull(exec: *mut MongoExtensionExecAggStage) -> Result<Option<Row>, String> {
-    let result = next_result(exec)?;
+    let result = next_result(exec, ptr::null_mut())?;
     let row = read_container(&result.result_document)
         .map(|document| (document, read_container(&result.result_metadata)));
     release(result.result_document);
@@ -143,10 +140,13 @@ unsafe fn pull(exec: *mut MongoExtensionExecAggStage) -> Result<Option<Row>, Str
     Ok(row)
 }
 
-unsafe fn drain(exec: *mut MongoExtensionExecAggStage) -> u64 {
+unsafe fn drain(
+    exec: *mut MongoExtensionExecAggStage,
+    query: *mut MongoExtensionQueryExecutionContext,
+) -> u64 {
     let mut bytes = 0;
     loop {
-        let result = next_result(exec).unwrap();
+        let result = next_result(exec, query).unwrap();
         bytes += release(result.result_document) + release(result.result_metadata);
         if result.code == MongoExtensionGetNextResultCode::kEOF {
             return bytes;
@@ -186,7 +186,11 @@ impl SdkCursor {
             ((*(*parse).vtable).destroy)(parse);
             let ast = element.parse_or_ast.ast;
             let mut logical = ptr::null_mut();
-            check_status(((*(*ast).vtable).bind)(ast, ptr::null(), &mut logical)).unwrap();
+            #[cfg(feature = "legacy-bind")]
+            let promote = (*(*ast).vtable).bind;
+            #[cfg(not(feature = "legacy-bind"))]
+            let promote = (*(*ast).vtable).promote;
+            check_status(promote(ast, ptr::null(), &mut logical)).unwrap();
             ((*(*ast).vtable).destroy)(ast);
             let mut exec = ptr::null_mut();
             check_status(((*(*logical).vtable).compile)(logical, &mut exec)).unwrap();
@@ -199,7 +203,7 @@ impl SdkCursor {
         unsafe { pull(self.0) }
     }
     pub fn drain_bytes(&mut self) -> u64 {
-        unsafe { drain(self.0) }
+        unsafe { drain(self.0, ptr::null_mut()) }
     }
     pub fn close(&mut self) {
         unsafe {
@@ -322,7 +326,7 @@ impl RawCursor {
         unsafe { pull(self.0) }
     }
     pub fn drain_bytes(&mut self) -> u64 {
-        unsafe { drain(self.0) }
+        unsafe { drain(self.0, ptr::null_mut()) }
     }
 }
 impl Drop for RawCursor {
@@ -353,26 +357,93 @@ pub fn status_cycle() {
     }
 }
 
-pub fn metrics_roundtrip(rows: i64) -> Document {
-    let mut cursor = SdkCursor::new(doc! {"rows": rows});
-    unsafe {
+// The host owns the metrics independently of the stage. get_metrics borrows
+// the same object throughout this operation, including the final EOF pull.
+#[repr(C)]
+struct BenchmarkQuery {
+    base: MongoExtensionQueryExecutionContext,
+    metrics: *mut MongoExtensionOperationMetrics,
+}
+
+impl BenchmarkQuery {
+    unsafe extern "C" fn get_metrics(
+        query: *const MongoExtensionQueryExecutionContext,
+        _: *mut MongoExtensionExecAggStage,
+        out: *mut *mut MongoExtensionOperationMetrics,
+    ) -> *mut MongoExtensionStatus {
+        *out = (*query.cast::<Self>()).metrics;
+        status::status_ok()
+    }
+
+    unsafe extern "C" fn interrupt(
+        _: *const MongoExtensionQueryExecutionContext,
+        _: *mut MongoExtensionStatus,
+    ) -> *mut MongoExtensionStatus {
+        status::status_ok()
+    }
+
+    unsafe extern "C" fn deadline(
+        _: *const MongoExtensionQueryExecutionContext,
+        out: *mut i64,
+    ) -> *mut MongoExtensionStatus {
+        *out = i64::MAX;
+        status::status_ok()
+    }
+
+    fn new(cursor: &SdkCursor) -> Self {
+        static VTABLE: MongoExtensionQueryExecutionContextVTable =
+            MongoExtensionQueryExecutionContextVTable {
+                check_for_interrupt: BenchmarkQuery::interrupt,
+                get_metrics: BenchmarkQuery::get_metrics,
+                get_deadline_timestamp_ms: BenchmarkQuery::deadline,
+                #[cfg(not(feature = "legacy-bind"))]
+                get_host_metrics: None,
+                #[cfg(not(feature = "legacy-bind"))]
+                set_batch_size: None,
+            };
         let mut metrics = ptr::null_mut();
-        check_status(((*(*cursor.0).vtable).create_metrics)(
-            cursor.0,
-            &mut metrics,
-        ))
-        .unwrap();
-        cursor.drain_bytes();
+        unsafe {
+            check_status(((*(*cursor.0).vtable).create_metrics)(
+                cursor.0,
+                &mut metrics,
+            ))
+            .unwrap();
+        }
+        assert!(!metrics.is_null());
+        Self {
+            base: MongoExtensionQueryExecutionContext { vtable: &VTABLE },
+            metrics,
+        }
+    }
+}
+
+impl Drop for BenchmarkQuery {
+    fn drop(&mut self) {
+        unsafe {
+            ((*(*self.metrics).vtable).destroy)(self.metrics);
+        }
+    }
+}
+
+pub fn metrics_roundtrip(rows: i64) -> Document {
+    let cursor = SdkCursor::new(doc! {"rows": rows});
+    let mut query = BenchmarkQuery::new(&cursor);
+    unsafe {
+        drain(cursor.0, ptr::from_mut(&mut query).cast());
         drop(cursor);
         let mut buffer = ptr::null_mut();
-        check_status(((*(*metrics).vtable).serialize)(metrics, &mut buffer)).unwrap();
+        check_status(((*(*query.metrics).vtable).serialize)(
+            query.metrics,
+            &mut buffer,
+        ))
+        .unwrap();
+        drop(query);
         let container = MongoExtensionByteContainer {
             type_: MongoExtensionByteContainerType::kByteBuf,
             bytes: MongoExtensionByteContainerBytes { buf: buffer },
         };
         let document = read_container(&container).unwrap();
         release(container);
-        ((*(*metrics).vtable).destroy)(metrics);
         document
     }
 }

@@ -9,7 +9,13 @@ description = "Sample cdylib for Docker e2e tests ($rustSdkE2e + extension YAML 
 crate-type = ["cdylib"]
 path = "src/lib.rs"
 
+[features]
+typed = []
+window = []
+passthrough = []
+
 [dependencies]
+serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
 bson = "2.15"
 extension-sdk-mongodb = { path = "../../extension-sdk-mongodb" }
 serde_json = "1"

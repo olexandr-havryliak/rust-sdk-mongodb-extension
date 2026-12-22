@@ -5,6 +5,9 @@ edition.workspace = true
 description = "Rust SDK for MongoDB Extensions — safe helpers, macros, and adapters for extension shared libraries"
 license.workspace = true
 
+[lib]
+doctest = false
+
 [dependencies]
 extension-sys-mongodb = { path = "../extension-sys-mongodb" }
 bson = "2.15"

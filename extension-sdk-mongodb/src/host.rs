@@ -7,7 +7,7 @@ use bson::Document;
 use crate::error::{ExtensionError, Result};
 use crate::sys::{
     MongoExtensionAggStageAstNode, MongoExtensionByteView, MongoExtensionHostPortal,
-    MongoExtensionHostServicesVTable, MONGO_EXTENSION_STATUS_OK,
+    MongoExtensionHostServicesVTable,
 };
 
 static HOST_SERVICES_VTABLE_ADDR: OnceLock<usize> = OnceLock::new();
@@ -17,10 +17,10 @@ static EXTENSION_OPTIONS_SNAPSHOT: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 /// Save host services for the extension lifetime (call from `initialize` once).
 /// The first non-null registration wins; later registrations do not replace it.
 ///
-/// Raw host pointers can only enter the SDK through an unsafe boundary:
+/// Passing a host pointer requires an unsafe block, even for a null pointer.
 ///
-/// ```compile_fail
-/// extension_sdk_mongodb::host::set_host_services(std::ptr::null());
+/// ```rust
+/// unsafe { extension_sdk_mongodb::host::set_host_services(std::ptr::null()) }
 /// ```
 /// # Safety
 /// A non-null `services` must point to a readable, aligned host-services object.
@@ -59,30 +59,8 @@ pub fn create_id_lookup_ast(spec: &Document) -> Result<*mut MongoExtensionAggSta
     };
     let mut out: *mut MongoExtensionAggStageAstNode = std::ptr::null_mut();
     let st = unsafe { (vt.create_id_lookup)(view, std::ptr::addr_of_mut!(out)) };
-    if st.is_null() {
-        return Err(ExtensionError::Runtime(
-            "null status from create_id_lookup".into(),
-        ));
-    }
-    let svt = unsafe { (*st).vtable };
-    let code = unsafe { ((*svt).get_code)(st) };
-    let reason = if code == MONGO_EXTENSION_STATUS_OK {
-        None
-    } else {
-        let view = unsafe { ((*svt).get_reason)(st) };
-        let message = if view.data.is_null() || view.len == 0 {
-            "create_id_lookup failed".to_string()
-        } else {
-            let bytes = unsafe { std::slice::from_raw_parts(view.data, view.len as usize) };
-            String::from_utf8_lossy(bytes).into_owned()
-        };
-        Some(message)
-    };
     unsafe {
-        ((*svt).destroy)(st);
-    }
-    if let Some(reason) = reason {
-        return Err(ExtensionError::HostError { code, reason });
+        crate::status::consume(st)?;
     }
     if out.is_null() {
         return Err(ExtensionError::Runtime(
@@ -107,27 +85,7 @@ pub(crate) fn create_host_parse_node(
             },
             &mut out,
         );
-        if st.is_null() {
-            return Err(ExtensionError::Runtime(
-                "null status from create_host_agg_stage_parse_node".into(),
-            ));
-        }
-        let svt = &*(*st).vtable;
-        let code = (svt.get_code)(st);
-        let reason = (svt.get_reason)(st);
-        let message = if reason.data.is_null() || reason.len == 0 {
-            "create_host_agg_stage_parse_node failed".into()
-        } else {
-            String::from_utf8_lossy(std::slice::from_raw_parts(reason.data, reason.len as usize))
-                .into_owned()
-        };
-        (svt.destroy)(st);
-        if code != MONGO_EXTENSION_STATUS_OK {
-            return Err(ExtensionError::HostError {
-                code,
-                reason: message,
-            });
-        }
+        crate::status::consume(st)?;
     }
     if out.is_null() {
         return Err(ExtensionError::Runtime(
@@ -177,12 +135,10 @@ pub unsafe fn cache_extension_options_from_portal(portal: *const MongoExtensionH
     let mut slot = EXTENSION_OPTIONS_SNAPSHOT
         .lock()
         .expect("extension options mutex");
-    if v.data.is_null() || v.len == 0 {
-        *slot = Some(Vec::new());
-        return;
-    }
-    let slice = std::slice::from_raw_parts(v.data, v.len as usize);
-    *slot = Some(slice.to_vec());
+    *slot = crate::byte_buf::bytes(&v)
+        .ok()
+        .filter(|bytes| !bytes.is_empty())
+        .map(<[u8]>::to_vec);
 }
 
 /// Snapshot of extension options bytes (clone), if [`cache_extension_options_from_portal`](cache_extension_options_from_portal) ran.

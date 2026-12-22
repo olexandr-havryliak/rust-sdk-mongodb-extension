@@ -7,6 +7,17 @@ fn metrics_survive_cursor_destruction_and_count_exact_rows() {
 }
 
 #[test]
+fn empty_cursor_does_not_count_eof_as_a_row() {
+    assert_eq!(metrics_roundtrip(0), doc! {});
+}
+
+#[test]
+fn metrics_do_not_accumulate_across_operations() {
+    assert_eq!(metrics_roundtrip(2), doc! {"rows": 2i64});
+    assert_eq!(metrics_roundtrip(1), doc! {"rows": 1i64});
+}
+
+#[test]
 fn raw_and_sdk_emit_identical_documents_metadata_and_repeated_eof() {
     initialize();
     for metadata in [false, true] {

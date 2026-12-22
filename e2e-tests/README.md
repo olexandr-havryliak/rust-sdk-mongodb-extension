@@ -4,7 +4,7 @@ The [Rust SDK for MongoDB Extensions](../README.md) uses Docker for workspace te
 
 | Extension check | What it verifies | Command |
 | --- | --- | --- |
-| OpenSearch stage registration | The standalone harness loads `$vectorSearch` into mongod and exercises it with the backend offline. | `./e2e-tests/run-e2e.sh` |
+| SDK aggregation stages | Five SDK fixtures cover BSON output, metadata, error handling, cursor batches and explain. | `./e2e-tests/run-e2e.sh` |
 | Semantic reranking | A separate Compose stack runs mongod and a real CPU model and checks reranking with manifest and environment-only settings. | `./examples/semantic-rerank/run-e2e.sh` |
 
 For tests with a live OpenSearch backend, see the [OpenSearch demo](../examples/opensearch/README.md). For scoring-service tests, see the [rerank guide](../examples/semantic-rerank/README.md). The [testing guide](../TESTING.md) covers workspace checks and CI.
@@ -24,12 +24,12 @@ Extensions are **Linux-only** in upstream MongoDB; these scripts default to the 
 
 ### Extension `cdylib` (workspace crates)
 
-- **E2E image**: [`Dockerfile`](Dockerfile) uses the **repository root** as Docker build context. It compiles **`opensearch_extension`** into one shared library, then writes its extension config under **`/etc/mongo/extensions`**.
+- **E2E image**: [`Dockerfile`](Dockerfile) uses the **repository root** as Docker build context. It builds the source fixture and four variants of `e2e_extension` as separate libraries, then writes their configs under **`/etc/mongo/extensions`**.
   Trigger a build with **`./e2e-tests/run-e2e.sh`** or by running Compose **up --build** (see **Executing**).
 
 ### Rust crates without a full Mongo stack
 
-Run `./e2e-tests/run-sdk-tests-docker.sh` to build and test the workspace inside the Rust toolchain container.
+Run `./e2e-tests/run-sdk-tests-docker.sh` to build and test the SDK and its fixtures inside the Rust toolchain container.
 
 ### Fuzz binary
 
@@ -39,9 +39,9 @@ The **`mongo_extension_fuzz`** crate is a normal workspace member; **`cargo test
 
 ## Executing
 
-### Rust workspace tests (Docker, no host `cargo`)
+### SDK tests (Docker, no host `cargo`)
 
-Runs **`cargo test --workspace`** in a container with the repo mounted:
+Runs the SDK, sys, ABI harness and fixture tests with explicit Cargo package selection. The typed, passthrough and window variants build separately to avoid duplicate exported symbols.
 
 ```bash
 chmod +x e2e-tests/run-sdk-tests-docker.sh
@@ -57,7 +57,7 @@ Override the toolchain image: **`RUST_TEST_IMAGE=my-registry/rust:nightly ./e2e-
 
 ### End-to-end: `mongod` + `mongosh` scripts
 
-Builds the e2e image, starts **`mongod`** from **`percona/percona-server-mongodb:9.0`** with **`featureFlagExtensionsAPI`**, **`--extensionsConfigPath /etc/mongo/extensions`**, and **`--loadExtensions opensearch`**, then runs a load smoke test for **`$vectorSearch`**. The smoke test expects OpenSearch connection errors because this minimal e2e stack does not start OpenSearch; that still verifies that MongoDB loaded and registered the extension stage instead of rejecting it as unknown. The local test library is unsigned, so the harness also sets **`featureFlagExtensionsApiSignatureValidation=false`**; production deployments should use the server’s expected signing/validation flow.
+The standalone server loads `$sdkPerfSource`, `$rustSdkE2e`, `$sdkPass`, `$sdkTyped` and `$sdkReverse`. The [aggregation script](scripts/aggregate_e2e.js) checks the configured manifest value, ordered BSON documents, bounded windows, metadata, errors, explicit `getMore` and `killCursors` commands, and explain output. The SDK targets the MongoDB v9.0.9 ABI. The local test library is unsigned, so the harness also sets **`featureFlagExtensionsApiSignatureValidation=false`**; production deployments should use the server’s expected signing/validation flow.
 
 ```bash
 chmod +x e2e-tests/run-e2e.sh
@@ -77,7 +77,7 @@ CSRS, and two single-node shards. Only mongos loads the test extension. It
 investigates post-bind DPL construction of `$lookup` without a client-supplied
 namespace or MongoDB server changes. It verifies full documents, candidate
 order, scores, missing/repeated IDs, updates, and absence of shard collection
-scans. It is separate from the standalone OpenSearch smoke flow.
+scans. It is separate from the standalone SDK flow.
 
 ```bash
 bash e2e-tests/run-router-lookup-poc.sh
@@ -95,7 +95,7 @@ bash examples/opensearch-mongos/run-demo.sh test
 
 ### Random aggregation fuzz (Docker + live `mongod`)
 
-Sends bounded random pipelines starting with **`$vectorSearch`** (same stack and extension as e2e). Occasionally appends **`$match`** / **`$project`**. Not LLVM libFuzzer; uses **`maxTimeMS`** per aggregate and alternates empty vs non-empty collections.
+Generates deterministic pipelines from a seed, varies the batch size and compares every BSON document with the expected sequence, including EOF. Each run uses a unique collection. A mismatch, server error, timeout or failed final ping fails the run. Use `SEED` and the reported iteration to reproduce the input.
 
 ```bash
 chmod +x e2e-tests/run-fuzz-e2e.sh
@@ -134,7 +134,7 @@ docker compose -f e2e-tests/docker-compose.yml --project-name rust-sdk-mongo-e2e
 
 ### Re-run individual `mongosh` scripts
 
-Scripts live under **`e2e-tests/scripts/`**. With the stack running, exec into the **`mongo`** service and run them by path (e.g. **`mongosh /scripts/opensearch_extension_load_e2e.js`**) or copy the pipeline into an interactive shell.
+Scripts live under **`e2e-tests/scripts/`**. With the stack running, exec into the **`mongo`** service and run them by path (e.g. **`mongosh /scripts/aggregate_e2e.js`**) or copy the pipeline into an interactive shell.
 
 ### Checks And Sanitizers
 

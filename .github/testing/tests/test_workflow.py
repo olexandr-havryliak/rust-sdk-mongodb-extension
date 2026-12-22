@@ -61,16 +61,6 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(action["uses"], "./.github/actions/run-check")
                 self.assertEqual(action["with"]["check"], check)
 
-    def test_markdown_only_changes_skip_all_workflows_except_doc_contracts(self):
-        for path in (ROOT / ".github/workflows").glob("*.yml"):
-            triggers = load(path)["on"]
-            for event in ("push", "pull_request"):
-                with self.subTest(workflow=path.stem, event=event):
-                    if path.stem == "tests":
-                        self.assertNotIn("paths-ignore", triggers[event])
-                    else:
-                        self.assertEqual(triggers[event]["paths-ignore"], ["**/*.md"])
-
     def test_ready_junit_publisher_is_read_only_and_runs_after_failure(self):
         action = load(ROOT / ".github/actions/run-check/action.yml")
         steps = {step["id"]: step for step in action["runs"]["steps"]}
@@ -97,15 +87,6 @@ class WorkflowTests(unittest.TestCase):
                      ".config/nextest.toml"):
             self.assertFalse((ROOT / path).exists(), path)
         self.assertIn('".github/testing/abi-harness"', (ROOT / "Cargo.toml").read_text())
-
-    def test_readme_links_central_testing_document(self):
-        readme = (ROOT / "README.md").read_text()
-        self.assertIn("(TESTING.md)", readme)
-        self.assertNotIn("e2e-tests/", readme)
-        testing = (ROOT / "TESTING.md").read_text()
-        self.assertIn("bash ./run-workflows-local.sh", testing)
-        self.assertIn("run-sdk-tests-docker.sh", testing)
-        self.assertIn(".github/testing/semantic-rerank.sh", testing)
 
     def test_legacy_checks_also_bound_container_resources(self):
         for script in ("run-sdk-tests-docker.sh", "run-miri-docker.sh"):

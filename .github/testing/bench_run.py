@@ -26,6 +26,15 @@ def benchmark_command(mode, common, label, has_base):
     return command
 
 
+def benchmark_options(workspace):
+    options = ["--locked", "--manifest-path", str(workspace / "Cargo.toml"), "-p", "sdk_benchmarks"]
+    # Both generations advertise API 1.0. Only the old AST vtable has a bind slot.
+    abi = (workspace / "extension-sys-mongodb/src/abi.rs").read_text()
+    if any(line.lstrip().startswith("pub bind:") for line in abi.splitlines()):
+        options.extend(["--features", "legacy-bind"])
+    return options
+
+
 def prepare_base(directory, archive):
     directory = Path(directory)
     with tarfile.open(archive) as bundle:
@@ -64,7 +73,7 @@ def main():
             for label, workspace in workspaces:
                 environment = dict(env, CARGO_TARGET_DIR=str(ROOT / f"target/performance/{label}"),
                                    GUNGRAUN_WORKSPACE_ROOT=str(workspace))
-                common = ["--locked", "--manifest-path", str(workspace / "Cargo.toml"), "-p", "sdk_benchmarks"]
+                common = benchmark_options(workspace)
                 contract = execute(f"{label} ABI benchmark contracts", ["cargo", "test", *common, "--test", "abi"],
                                    report / f"{label}-contracts.log", env=environment)
                 cases.append(contract)

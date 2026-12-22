@@ -5,10 +5,10 @@
 //! - **`ITERATIONS`** — default `5000`.
 //! - **`SEED`** — optional `u64` for reproducibility.
 //! - **`PER_ITER_TIMEOUT_MS`** — server-side `maxTimeMS` for the aggregate cursor (default `8000`).
-//! - **`FUZZ_DATABASE`** — database name for scratch collections (default `mongo_extension_fuzz`).
+//! - **`FUZZ_DATABASE`** — database for the collection namespace (default `mongo_extension_fuzz`).
 //!
 //! This is **not** LLVM libFuzzer; it is a bounded random driver to stress server + extension parse/exec paths.
-//! Stages match the OpenSearch demo Docker image: **`$vectorSearch`**.
+//! Every generated SDK pipeline has a complete expected BSON sequence.
 
 use std::env;
 use std::process::ExitCode;
@@ -31,7 +31,7 @@ fn random_ascii(rng: &mut StdRng, max_len: usize) -> String {
 }
 
 fn random_bson_leaf(rng: &mut StdRng) -> Bson {
-    match rng.gen_range(0u8..9) {
+    match rng.gen_range(0u8..10) {
         0 => Bson::Null,
         1 => Bson::Boolean(rng.gen()),
         2 => Bson::Int32(rng.gen()),
@@ -42,12 +42,14 @@ fn random_bson_leaf(rng: &mut StdRng) -> Bson {
             pattern: random_ascii(rng, 8),
             options: "i".into(),
         }),
-        7 => Bson::DateTime(bson::DateTime::now()),
+        7 => Bson::DateTime(bson::DateTime::from_millis(
+            rng.gen_range(0..2_000_000_000_000i64),
+        )),
         8 => Bson::Timestamp(bson::Timestamp {
             time: rng.gen(),
             increment: rng.gen(),
         }),
-        _ => Bson::ObjectId(bson::oid::ObjectId::new()),
+        _ => Bson::ObjectId(bson::oid::ObjectId::from_bytes(rng.gen())),
     }
 }
 
@@ -76,59 +78,72 @@ fn random_bson_value(rng: &mut StdRng, depth: u8) -> Bson {
     }
 }
 
-fn random_search_like_inner(rng: &mut StdRng) -> Document {
-    let paths = ["name", "description", "category", "nested.text"];
-    let queries = ["waterproof", "rain shell", "day pack", "boots", ""];
-    let mut inner = doc! {
-        "path": paths[rng.gen_range(0..paths.len())],
-        "query": queries[rng.gen_range(0..queries.len())],
-    };
-    if rng.gen_bool(0.45) {
-        let limit = match rng.gen_range(0u8..8) {
-            0 => 0i64,
-            1 => -1i64,
-            2 => 1001i64,
-            _ => rng.gen_range(1i64..=25),
-        };
-        inner.insert("limit", limit);
+#[derive(Debug)]
+struct Case {
+    stages: Vec<Document>,
+    expected: Vec<Document>,
+    batch: u32,
+}
+fn build_case(rng: &mut StdRng) -> Case {
+    let rows = rng.gen_range(0..=8i64);
+    let bytes = rng.gen_range(0..=32i64);
+    let mut stages = vec![doc! {"$sdkPerfSource":{"rows":rows,"payload_bytes":bytes}}];
+    let mut expected: Vec<_> = (0..rows)
+        .map(|id| doc! {"_id":id,"payload":"x".repeat(bytes as usize)})
+        .collect();
+    if rng.gen_bool(0.5) {
+        stages.push(doc! {"$sdkPass":{}});
     }
-    if rng.gen_bool(0.22) {
-        inner.insert("filter", doc! { "term": { "category": "bags" } });
+    if rng.gen_bool(0.5) {
+        let limit = rng.gen_range(1..=10i32);
+        stages.push(doc! {"$sdkReverse":{"limit":limit}});
+        expected.truncate(limit as usize);
+        expected.reverse();
     }
-    if rng.gen_bool(0.10) {
-        inner.insert(random_ascii(rng, 10), random_bson_value(rng, 1));
+    let probe = random_bson_value(rng, 2);
+    stages.push(doc! {"$rustSdkE2e":{"probe":probe.clone()}});
+    if expected.is_empty() {
+        expected.push(doc! {});
     }
-    inner
+    for row in &mut expected {
+        row.insert("rustSdkE2eExtensionParam", "sdk_manifest_probe");
+        row.insert("probe", probe.clone());
+    }
+    if rng.gen_bool(0.4) {
+        let n = rng.gen_range(1..=5i32);
+        stages.push(doc! {"$limit":n});
+        expected.truncate(n as usize);
+    }
+    Case {
+        stages,
+        expected,
+        batch: rng.gen_range(1..=4),
+    }
 }
 
-fn random_vector_search_stage(rng: &mut StdRng) -> Document {
-    doc! { "$vectorSearch": random_search_like_inner(rng) }
-}
-
-/// Vector stage with optional trailing `$match` / `$project`.
-fn build_random_pipeline(rng: &mut StdRng) -> Vec<Document> {
-    let first = random_vector_search_stage(rng);
-    let mut pipe = vec![first];
-    if rng.gen_bool(0.14) {
-        pipe.push(doc! { "$match": {} });
-    }
-    if rng.gen_bool(0.05) {
-        pipe.push(doc! { "$project": { "_id": 1i32 } });
-    }
-    pipe
-}
-
-async fn drain_aggregate(
-    coll: &mongodb::Collection<Document>,
-    pipeline: Vec<Document>,
-    max_time_ms: u64,
-) -> Result<(), String> {
+async fn verify(coll: &mongodb::Collection<Document>, case: &Case, ms: u64) -> Result<(), String> {
     let mut cursor = coll
-        .aggregate(pipeline)
-        .max_time(Duration::from_millis(max_time_ms))
+        .aggregate(case.stages.clone())
+        .batch_size(case.batch)
+        .max_time(Duration::from_millis(ms))
         .await
         .map_err(|e| e.to_string())?;
-    while let Some(_doc) = cursor.try_next().await.map_err(|e| e.to_string())? {}
+    for (index, expected) in case.expected.iter().enumerate() {
+        let actual = cursor.try_next().await.map_err(|e| e.to_string())?;
+        if actual.as_ref() != Some(expected) {
+            return Err(format!(
+                "row {index}: expected {expected:?}, got {actual:?}"
+            ));
+        }
+    }
+    if cursor
+        .try_next()
+        .await
+        .map_err(|e| e.to_string())?
+        .is_some()
+    {
+        return Err("extra output after expected EOF".into());
+    }
     Ok(())
 }
 
@@ -154,7 +169,7 @@ async fn main() -> ExitCode {
         .unwrap_or(8_000);
 
     eprintln!(
-        "mongo_extension_fuzz uri={uri} iterations={iterations} seed={seed} stages=$vectorSearch max_time_ms={per_ms}"
+        "mongo_extension_fuzz iterations={iterations} seed={seed} stages=SDK max_time_ms={per_ms}"
     );
 
     let client = match Client::with_uri_str(&uri).await {
@@ -166,76 +181,94 @@ async fn main() -> ExitCode {
     };
 
     let db = client.database(&env::var("FUZZ_DATABASE").unwrap_or_else(|_| DEFAULT_DB.to_string()));
-    let _ = db.drop().await;
 
-    let coll_t = db.collection::<Document>("fuzz_t");
-    let coll_empty = db.collection::<Document>("fuzz_empty");
-    if let Err(e) = db.create_collection("fuzz_t").await {
-        eprintln!("create_collection fuzz_t: {e}");
+    if iterations == 0 || per_ms == 0 {
+        eprintln!("iterations and timeout must be positive");
+        return ExitCode::FAILURE;
     }
-    if let Err(e) = coll_t.insert_one(doc! { "_id": 1i32, "n": 1i32 }).await {
-        eprintln!("seed fuzz_t: {e}");
-        return ExitCode::from(1);
+    let name = format!("sdk_fuzz_{}", bson::oid::ObjectId::new());
+    if let Err(e) = db.create_collection(&name).await {
+        eprintln!("cannot create SDK fixture: {e}");
+        return ExitCode::FAILURE;
     }
-    if let Err(e) = db.create_collection("fuzz_empty").await {
-        eprintln!("create_collection fuzz_empty: {e}");
-    }
-
+    let coll = db.collection::<Document>(&name);
     let mut rng = StdRng::seed_from_u64(seed);
-    let mut ok = 0u64;
-    let mut err = 0u64;
-    let mut timeouts = 0u64;
-
     let wall_timeout = Duration::from_millis(per_ms.saturating_add(2500));
-
-    for _ in 0..iterations {
-        let coll = if rng.gen_bool(0.28) {
-            &coll_empty
-        } else {
-            &coll_t
+    for index in 0..iterations {
+        let case = build_case(&mut rng);
+        let failure = match timeout(wall_timeout, verify(&coll, &case, per_ms)).await {
+            Ok(Ok(())) => continue,
+            Ok(Err(reason)) => reason,
+            Err(_) => "timeout".into(),
         };
-        let pipeline = build_random_pipeline(&mut rng);
-        let r = timeout(wall_timeout, drain_aggregate(coll, pipeline, per_ms)).await;
-        match r {
-            Err(_) => timeouts += 1,
-            Ok(Ok(())) => ok += 1,
-            Ok(Err(_)) => err += 1,
-        }
+        eprintln!("seed={seed} iteration={index} {failure} {case:?}");
+        let _ = coll.drop().await;
+        return ExitCode::FAILURE;
     }
-
-    eprintln!("done ok={ok} err={err} timeouts={timeouts} (driver/server errors are expected; rising timeouts may indicate stalls)");
+    if let Err(e) = coll.drop().await {
+        eprintln!("cannot remove SDK fixture: {e}");
+        return ExitCode::FAILURE;
+    }
+    if let Err(e) = db.run_command(doc! {"ping":1}).await {
+        eprintln!("final ping failed: {e}");
+        return ExitCode::FAILURE;
+    }
+    eprintln!("verified {iterations} SDK pipelines");
     ExitCode::SUCCESS
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn vector_search_stage_has_operator_path_and_query() {
-        let mut rng = StdRng::seed_from_u64(7);
-        let d = random_vector_search_stage(&mut rng);
-        let inner = d.get_document("$vectorSearch").expect("inner");
-        assert!(inner.contains_key("path"));
-        assert!(inner.contains_key("query"));
-    }
-
-    #[test]
-    fn pipeline_first_stage_is_loaded_extension() {
-        let mut rng = StdRng::seed_from_u64(5);
-        for _ in 0..200 {
-            let p = build_random_pipeline(&mut rng);
-            let k = p[0].keys().next().expect("one key");
-            assert!(k.as_str() == "$vectorSearch", "unexpected stage {k}");
+    fn reproduces_bson_and_batch_from_seed() {
+        let mut a = StdRng::seed_from_u64(5);
+        let mut b = a.clone();
+        for _ in 0..100 {
+            let x = build_case(&mut a);
+            let y = build_case(&mut b);
+            assert_eq!(x.batch, y.batch);
+            assert_eq!(x.stages, y.stages);
+            assert_eq!(x.expected, y.expected);
         }
     }
-
     #[test]
-    fn pipeline_is_non_empty() {
-        let mut rng = StdRng::seed_from_u64(4);
-        for _ in 0..50 {
-            let p = build_random_pipeline(&mut rng);
-            assert!(!p.is_empty(), "pipeline must have at least one stage");
+    fn empty_source_yields_exactly_one_synthetic_row() {
+        let mut rng = StdRng::seed_from_u64(42);
+        let case = (0..200)
+            .map(|_| build_case(&mut rng))
+            .find(|c| {
+                c.stages[0]
+                    .get_document("$sdkPerfSource")
+                    .unwrap()
+                    .get_i64("rows")
+                    == Ok(0)
+            })
+            .unwrap();
+        assert_eq!(case.expected.len(), 1);
+        assert!(!case.expected[0].contains_key("_id"));
+        assert!(case.expected[0].contains_key("probe"));
+    }
+    #[test]
+    fn reverse_is_bounded_before_limit() {
+        let mut rng = StdRng::seed_from_u64(42);
+        for _ in 0..100 {
+            let c = build_case(&mut rng);
+            let rows = c.stages[0]
+                .get_document("$sdkPerfSource")
+                .unwrap()
+                .get_i64("rows")
+                .unwrap();
+            if rows == 0 {
+                continue;
+            }
+            let limit = c
+                .stages
+                .iter()
+                .find_map(|s| s.get_document("$sdkReverse").ok())
+                .map(|s| s.get_i32("limit").unwrap());
+            let first = limit.map_or(0, |n| rows.min(i64::from(n)) - 1);
+            assert_eq!(c.expected[0].get_i64("_id"), Ok(first));
         }
     }
 }

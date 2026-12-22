@@ -783,6 +783,7 @@ version = "0.1.0"
 dependencies = [
  "bson",
  "extension-sdk-mongodb",
+ "serde-saphyr",
  "serde_json",
 ]
 

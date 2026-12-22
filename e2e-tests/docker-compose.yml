@@ -11,8 +11,7 @@ services:
       args:
         MONGO_IMAGE: ${MONGO_IMAGE:-percona/percona-server-mongodb:9.0}
     volumes:
-      - ./scripts:/scripts:ro
-      - ../examples/data-federation/fixtures:/federation-data:ro
+      - ./scripts/aggregate_e2e.js:/scripts/aggregate_e2e.js:ro
     ports:
       - "27017:27017"
     healthcheck:
@@ -30,14 +29,16 @@ services:
   # Example: ITERATIONS=2000 ./e2e-tests/run-fuzz-e2e.sh
   fuzz:
     cpus: 2
-    image: rust:bookworm
+    build:
+      context: ..
+      dockerfile: e2e-tests/Dockerfile
+      target: fuzz
+      args:
+        MONGO_IMAGE: ${MONGO_IMAGE:-percona/percona-server-mongodb:9.0}
     profiles: ["fuzz"]
     depends_on:
       mongo:
         condition: service_healthy
-    working_dir: /build
-    volumes:
-      - ..:/build
     environment:
       CARGO_BUILD_JOBS: "2"
       MONGODB_URI: mongodb://mongo:27017
@@ -45,6 +46,3 @@ services:
       SEED: "${SEED:-}"
       PER_ITER_TIMEOUT_MS: "${PER_ITER_TIMEOUT_MS:-8000}"
       FUZZ_DATABASE: "${FUZZ_DATABASE:-mongo_extension_fuzz}"
-      # Avoid writing Linux artifacts into the host workspace ./target when mounting the repo.
-      CARGO_TARGET_DIR: /tmp/mongo-extension-fuzz-target
-    command: ["sh", "-c", "cargo run -p mongo_extension_fuzz --release"]

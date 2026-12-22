@@ -6,6 +6,8 @@ typedef struct MongoExtensionLogicalAggStage MongoExtensionLogicalAggStage;
 typedef struct MongoExtensionExecAggStage MongoExtensionExecAggStage;
 typedef struct MongoExtensionDistributedPlanLogic MongoExtensionDistributedPlanLogic;
 typedef struct MongoExtensionQueryExecutionContext MongoExtensionQueryExecutionContext;
+typedef struct MongoExtensionPipelineRewriteContext MongoExtensionPipelineRewriteContext;
+typedef struct MongoExtensionPipelineDependencies MongoExtensionPipelineDependencies;
 #include "mongodb_extension_api.h"
 #include <dlfcn.h>
 #include <limits.h>
@@ -109,6 +111,95 @@ static const MongoExtension *initialize(void *library) {
     return result;
 }
 
+/* BSON {x: 1} and {m: 2}. Both views remain owned by the C upstream. */
+static const uint8_t document[] = {12, 0, 0, 0, 16, 'x', 0, 1, 0, 0, 0, 0};
+static const uint8_t metadata[] = {12, 0, 0, 0, 16, 'm', 0, 2, 0, 0, 0, 0};
+static MongoExtensionOperationMetrics *metrics;
+static MongoExtensionExecAggStage *current_exec;
+static unsigned pulls;
+
+static MongoExtensionStatus *get_metrics(const MongoExtensionQueryExecutionContext *ctx,
+                                         MongoExtensionExecAggStage *exec,
+                                         MongoExtensionOperationMetrics **out) {
+    REQUIRE(ctx != NULL && exec == current_exec);
+    *out = metrics;
+    return fixture_ok();
+}
+
+static MongoExtensionStatus *interrupt(const MongoExtensionQueryExecutionContext *ctx,
+                                      MongoExtensionStatus *out) {
+    REQUIRE(ctx && out);
+    return fixture_ok();
+}
+
+static MongoExtensionStatus *deadline(const MongoExtensionQueryExecutionContext *ctx, int64_t *out) {
+    REQUIRE(ctx && out);
+    *out = INT64_MAX;
+    return fixture_ok();
+}
+
+static MongoExtensionStatus *pull(MongoExtensionExecAggStage *stage,
+                                  MongoExtensionQueryExecutionContext *ctx,
+                                  MongoExtensionGetNextResult *result) {
+    REQUIRE(stage != current_exec && ctx != NULL);
+    *result = (MongoExtensionGetNextResult){.code = kEOF};
+    if (pulls == 0) result->code = kPauseExecution;
+    if (pulls == 1) {
+        result->code = kAdvanced;
+        result->resultDocument.bytes.view = (MongoExtensionByteView){document, sizeof(document)};
+        result->resultMetadata.bytes.view = (MongoExtensionByteView){metadata, sizeof(metadata)};
+    }
+    ++pulls;
+    return fixture_ok();
+}
+
+static void check_metrics(MongoExtensionByteBuf *buf) {
+    REQUIRE(buf != NULL);
+    MongoExtensionByteView value = buf->vtable->get_view(buf);
+    REQUIRE(value.len == sizeof(metadata) && memcmp(value.data, metadata, value.len) == 0);
+    buf->vtable->destroy(buf);
+}
+
+static void exercise_stream(MongoExtensionExecAggStage *exec) {
+    current_exec = exec;
+    MongoExtensionExecAggStageVTable upstream_vt = *exec->vtable;
+    upstream_vt.get_next = pull;
+    MongoExtensionExecAggStage upstream = {&upstream_vt};
+    MongoExtensionQueryExecutionContextVTable query_vt = {
+        .check_for_interrupt = interrupt, .get_metrics = get_metrics,
+        .get_deadline_timestamp_ms = deadline
+    };
+    MongoExtensionQueryExecutionContext query = {&query_vt};
+    status_ok(exec->vtable->create_metrics(exec, &metrics));
+    REQUIRE(metrics != NULL);
+    status_ok(metrics->vtable->update(metrics, (MongoExtensionByteView){metadata, sizeof(metadata)}));
+    status_ok(exec->vtable->set_source(exec, &upstream));
+    status_ok(exec->vtable->open(exec));
+    MongoExtensionGetNextResult next = {0};
+    status_ok(exec->vtable->get_next(exec, &query, &next));
+    REQUIRE(next.code == kPauseExecution);
+    status_ok(exec->vtable->get_next(exec, &query, &next));
+    REQUIRE(next.code == kAdvanced);
+    REQUIRE(next.resultDocument.type == kByteView && next.resultMetadata.type == kByteView);
+    REQUIRE(next.resultDocument.bytes.view.data == document && next.resultDocument.bytes.view.len == sizeof(document));
+    REQUIRE(next.resultMetadata.bytes.view.data == metadata && next.resultMetadata.bytes.view.len == sizeof(metadata));
+    for (size_t i = 0; i < 2; ++i) {
+        status_ok(exec->vtable->get_next(exec, &query, &next));
+        REQUIRE(next.code == kEOF && next.resultDocument.bytes.view.len == 0);
+        REQUIRE(next.resultMetadata.bytes.view.len == 0);
+    }
+    MongoExtensionByteBuf *snapshot = NULL;
+    status_ok(exec->vtable->explain(exec, &query, kExecStats, &snapshot));
+    check_metrics(snapshot);
+    status_ok(exec->vtable->reopen(exec));
+    status_ok(exec->vtable->close(exec));
+    exec->vtable->destroy(exec);
+    snapshot = NULL;
+    status_ok(metrics->vtable->serialize(metrics, &snapshot));
+    metrics->vtable->destroy(metrics);
+    check_metrics(snapshot);
+}
+
 static void lifecycle(void *library, int malformed) {
     (void)initialize(library);
     /* BSON { "$abiHarness": {} }, owned by the C caller. */
@@ -141,6 +232,10 @@ static void lifecycle(void *library, int malformed) {
     MongoExtensionExpandedArrayElement element = {0};
     MongoExtensionExpandedArray array = {.size = 1, .elements = &element};
     status_ok(container->vtable->transfer(container, &array));
+    REQUIRE(container->vtable->size(container) == 0);
+    status = container->vtable->transfer(container, &array);
+    REQUIRE(status && status->vtable->get_code(status) != MONGO_EXTENSION_STATUS_OK);
+    status->vtable->destroy(status);
     container->vtable->destroy(container);
     REQUIRE(element.type == kAstNode);
     MongoExtensionAggStageAstNode *ast = element.parseOrAst.ast;
@@ -149,7 +244,7 @@ static void lifecycle(void *library, int malformed) {
     ast_clone->vtable->destroy(ast_clone);
     MongoExtensionCatalogContext context = {0};
     MongoExtensionLogicalAggStage *logical = NULL;
-    status_ok(ast->vtable->bind(ast, &context, &logical));
+    status_ok(ast->vtable->promote(ast, &context, &logical));
     MongoExtensionLogicalAggStage *logical_clone = NULL;
     status_ok(logical->vtable->clone(logical, &logical_clone));
     logical_clone->vtable->destroy(logical_clone);
@@ -157,17 +252,7 @@ static void lifecycle(void *library, int malformed) {
     serialized->vtable->destroy(serialized);
     MongoExtensionExecAggStage *exec = NULL;
     status_ok(logical->vtable->compile(logical, &exec));
-    status_ok(exec->vtable->open(exec));
-    for (size_t i = 0; i < 2; ++i) {
-        MongoExtensionGetNextResult next = {0};
-        status_ok(exec->vtable->get_next(exec, NULL, &next));
-        REQUIRE(next.code == kEOF);
-        REQUIRE(next.resultDocument.bytes.view.len == 0);
-        REQUIRE(next.resultMetadata.bytes.view.len == 0);
-    }
-    status_ok(exec->vtable->reopen(exec));
-    status_ok(exec->vtable->close(exec));
-    exec->vtable->destroy(exec);
+    exercise_stream(exec);
     logical->vtable->destroy(logical);
     ast->vtable->destroy(ast);
     parse->vtable->destroy(parse);

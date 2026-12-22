@@ -16,7 +16,7 @@
 //!
 //! ## Example
 //!
-//! ```ignore
+//! ```rust
 //! use extension_sdk_mongodb::export_transform_stage;
 //! export_transform_stage!("$myRustPass", true);
 //! ```
@@ -36,6 +36,7 @@ pub mod map_transform;
 pub mod operation_metrics;
 pub mod panics;
 pub mod passthrough;
+pub mod planner;
 pub mod source_stage;
 pub mod stage_context;
 pub mod stage_model;
@@ -59,7 +60,7 @@ pub use passthrough::{get_extension_impl, StageGlobals};
 pub use source_stage::{
     get_multi_source_extension_impl, get_source_extension_impl, SourceOps, SourceStage,
 };
-pub use stage_context::{OperationMetricsSink, StageContext};
+pub use stage_context::{CatalogContext, OperationMetricsSink, StageContext};
 pub use stage_model::{ExecutionModel, StageLifecycleShape, StagePlan};
 pub use stage_output::Next;
 pub use stage_properties::{
@@ -70,7 +71,7 @@ pub use transform_stage::TransformStage;
 
 /// Defines `get_mongodb_extension` exporting a single passthrough transform stage.
 ///
-/// ```ignore
+/// ```rust
 /// extension_sdk_mongodb::export_transform_stage!("$myRustPass", true);
 /// ```
 #[macro_export]
@@ -115,6 +116,21 @@ macro_rules! __export_map_stage_common {
         $static_properties_doc:path,
         $expand_from_args:expr
     ) => {
+        $crate::__export_map_stage_common!(
+            @configured $stage, $expect_empty,
+            $crate::map_transform::Transform::map($transform),
+            $on_eof, $on_init, $static_properties_doc, $expand_from_args
+        );
+    };
+    (
+        @configured $stage:literal,
+        $expect_empty:expr,
+        $transform:expr,
+        $on_eof:expr,
+        $on_init:expr,
+        $static_properties_doc:path,
+        $expand_from_args:expr
+    ) => {
         #[no_mangle]
         pub unsafe extern "C" fn get_mongodb_extension_versions(
             extension_versions: *mut $crate::sys::MongoExtensionAPIVersionVector,
@@ -128,7 +144,7 @@ macro_rules! __export_map_stage_common {
             host_services: *const $crate::sys::MongoExtensionHostServices,
             extension_out: *mut *const $crate::sys::MongoExtension,
         ) -> *mut $crate::sys::MongoExtensionStatus {
-            let globals = $crate::map_transform::MapStageGlobals {
+            let globals: $crate::map_transform::ExtensionConfig = $crate::map_transform::StageConfig {
                 name: $stage,
                 expect_empty: $expect_empty,
                 transform: $transform,
@@ -137,7 +153,7 @@ macro_rules! __export_map_stage_common {
                 static_properties_doc: $static_properties_doc,
                 expand_from_args_doc: $expand_from_args,
             };
-            $crate::map_transform::get_map_extension_impl(
+            $crate::map_transform::get_configured_extension(
                 globals,
                 version,
                 host_services,
@@ -155,12 +171,9 @@ macro_rules! __export_map_stage_common {
 /// Optional fifth argument `on_init` is `unsafe fn(*const MongoExtensionHostPortal) -> Result<(), String>`:
 /// runs during extension `initialize` (parse extension YAML via [`host::extension_options_raw`](crate::host::extension_options_raw)).
 ///
-/// ```ignore
+/// ```rust
 /// fn my_map(row: &bson::Document, args: &bson::Document) -> Result<bson::Document, String> { Ok(row.clone()) }
 /// extension_sdk_mongodb::export_map_transform_stage!("$myMap", false, my_map);
-/// extension_sdk_mongodb::export_map_transform_stage!("$myGen", false, my_map, my_on_eof);
-/// unsafe fn my_init(p: *const extension_sdk_mongodb::sys::MongoExtensionHostPortal) -> Result<(), String> { Ok(()) }
-/// extension_sdk_mongodb::export_map_transform_stage!("$x", false, my_map, my_on_eof, my_init);
 /// ```
 #[macro_export]
 macro_rules! export_map_transform_stage {
@@ -210,7 +223,7 @@ macro_rules! export_map_transform_stage {
 /// Pass the stage name literal (must match [`TransformStage::NAME`](TransformStage::NAME)), the same
 /// `expect_empty` flag as [`export_transform_stage!`](export_transform_stage), and the implementing type.
 ///
-/// ```ignore
+/// ```rust
 /// struct DoubleX;
 /// impl extension_sdk_mongodb::TransformStage for DoubleX {
 ///     const NAME: &'static str = "$doubleX";
@@ -225,20 +238,6 @@ macro_rules! export_map_transform_stage {
 #[macro_export]
 macro_rules! export_transform_stage_type {
     ($stage:literal, $expect_empty:expr, $t:ty $(,)? ) => {
-        fn __typed_transform_row(
-            row: &bson::Document,
-            args: &bson::Document,
-        ) -> std::result::Result<bson::Document, std::string::String> {
-            let parsed = <$t as $crate::transform_stage::TransformStage>::parse(args.clone())
-                .map_err(|e| e.to_string())?;
-            let mut ctx = $crate::stage_context::StageContext::new();
-            <$t as $crate::transform_stage::TransformStage>::transform(
-                row.clone(),
-                &parsed,
-                &mut ctx,
-            )
-            .map_err(|e| e.to_string())
-        }
         fn __typed_transform_static_properties() -> bson::Document {
             <$t as $crate::transform_stage::TransformStage>::properties().to_document()
         }
@@ -250,9 +249,9 @@ macro_rules! export_transform_stage_type {
             Ok(<$t as $crate::transform_stage::TransformStage>::expand(&a))
         }
         $crate::__export_map_stage_common!(
-            $stage,
+            @configured $stage,
             $expect_empty,
-            __typed_transform_row,
+            $crate::map_transform::Transform::typed::<$t>(),
             std::option::Option::None,
             std::option::Option::None,
             __typed_transform_static_properties,
@@ -266,7 +265,7 @@ macro_rules! export_transform_stage_type {
 ///
 /// Pass the implementing type (unit struct or zero-sized type).
 ///
-/// ```ignore
+/// ```rust
 /// struct MyGen;
 /// impl extension_sdk_mongodb::SourceStage for MyGen {
 ///     const NAME: &'static str = "$myGen";
@@ -336,6 +335,7 @@ macro_rules! export_source_stage {
                 on_extension_initialized: None,
                 static_properties_doc: __sdk_source_static_properties,
                 expand_inner: __sdk_source_expand_inner,
+                hooks: <$t as $crate::source_stage::SourceStage>::HOOKS,
                 merging_pipeline: Some(__sdk_source_merging_pipeline),
             };
         #[no_mangle]
@@ -375,27 +375,22 @@ macro_rules! export_window_stage {
             $factory(args)?;
             Ok($crate::Expansion::SelfStage)
         }
-        unsafe fn __window_init(
-            _: *const $crate::sys::MongoExtensionHostPortal,
-        ) -> Result<(), String> {
-            $( $initialize(&$crate::host::extension_options_snapshot().unwrap_or_default())?; )?
-            $crate::map_transform::install_window($factory);
-            Ok(())
-        }
-        fn __window_unused(
-            _: &bson::Document,
-            _: &bson::Document,
-        ) -> Result<bson::Document, String> {
-            Err("window executor was not initialized".into())
-        }
         $crate::__export_map_stage_common!(
-            $name,
+            @configured $name,
             false,
-            __window_unused,
+            $crate::map_transform::Transform::Window($factory),
             None,
-            Some(__window_init),
+            $crate::export_window_stage!(@init $($initialize)?),
             __window_properties,
             Some(__window_expand)
         );
     };
+    (@init) => { None };
+    (@init $initialize:path) => {{
+        unsafe fn __sdk_window_init(_: *const $crate::sys::MongoExtensionHostPortal) -> Result<(), String> {
+            $initialize(&$crate::host::extension_options_snapshot().unwrap_or_default())?;
+            Ok(())
+        }
+        Some(__sdk_window_init)
+    }};
 }

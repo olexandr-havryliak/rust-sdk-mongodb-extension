@@ -62,6 +62,8 @@ impl WindowExec {
         source: *mut MongoExtensionExecAggStage,
         ctx: *mut MongoExtensionQueryExecutionContext,
         out: *mut MongoExtensionGetNextResult,
+        exec: *mut MongoExtensionExecAggStage,
+        catalog: &Option<crate::CatalogContext>,
     ) -> ExtensionResult<*mut MongoExtensionStatus> {
         use MongoExtensionGetNextResultCode::*;
         out.write(empty_result(kEOF));
@@ -69,12 +71,9 @@ impl WindowExec {
             while !source.is_null() && self.input.len() < self.spec.limit {
                 let mut row = empty_result(kEOF);
                 let st = ((*(*source).vtable).get_next)(source, ctx, &mut row);
-                if !st.is_null() {
-                    if ((*(*st).vtable).get_code)(st) != MONGO_EXTENSION_STATUS_OK {
-                        self.stop();
-                        return Ok(st);
-                    }
-                    ((*(*st).vtable).destroy)(st);
+                if let Err(st) = status::check_upstream(st) {
+                    self.stop();
+                    return Ok(st);
                 }
                 if row.code == kPauseExecution {
                     out.write(row);
@@ -105,8 +104,7 @@ impl WindowExec {
             let result = if rows.is_empty() {
                 rows
             } else {
-                let mut stage_ctx = StageContext::new();
-                stage_ctx.bind_execution(ctx, None);
+                let mut stage_ctx = StageContext::for_exec(&ctx, exec, catalog.as_ref())?;
                 (self.spec.finish)(rows, &mut stage_ctx)?
             };
             self.output = Some(result.into_iter());

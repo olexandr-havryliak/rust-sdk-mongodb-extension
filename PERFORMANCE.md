@@ -81,7 +81,9 @@ small differences.
 
 With `BASE_REF`, the current fixture/harness and dependency lock are held fixed;
 only `extension-sdk-mongodb` and `extension-sys-mongodb` come from the baseline.
-Baseline SDK APIs must be compatible with the harness. Both versions run
+For SDKs with the former AST `bind` slot the runner selects the `legacy-bind` adapter.
+It uses the older source descriptor and query vtable layouts while keeping the measured
+workloads and assertions identical. Both versions run
 sequentially in the same pinned tool image with the same CPU limit. A compilation
 failure is reported, not treated as a performance result. Worktree changes to SDK
 files are included in the HEAD measurement; `HEAD_REF` identifies its parent Git

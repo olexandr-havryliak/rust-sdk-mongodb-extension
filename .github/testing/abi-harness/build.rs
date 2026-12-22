@@ -34,6 +34,10 @@ fn c_field(name: &str) -> &str {
         "view_pipeline" => "viewPipeline",
         "namespace_string" => "namespaceString",
         "uuid_string" => "uuidString",
+        "min_bounds" => "minBounds",
+        "max_bounds" => "maxBounds",
+        "shard_id" => "shardId",
+        "will_be_merged" => "willBeMerged",
         "in_router" => "inRouter",
         "result_document" => "resultDocument",
         "result_metadata" => "resultMetadata",
@@ -70,13 +74,6 @@ fn main() {
             _ => continue,
         };
         let name = identifier.to_string();
-        // These are opaque forward declarations in the public C header.
-        if matches!(
-            name.as_str(),
-            "MongoExtensionPipelineRewriteContext" | "MongoExtensionPipelineDependencies"
-        ) {
-            continue;
-        }
         let ctype = c_type(&name);
         let size = format!("{name}.sizeof");
         let align = format!("{name}.alignof");

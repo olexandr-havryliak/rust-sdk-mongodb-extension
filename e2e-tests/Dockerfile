@@ -9,16 +9,18 @@ WORKDIR /build
 COPY Cargo.lock ./
 COPY extension-sys-mongodb ./extension-sys-mongodb
 COPY extension-sdk-mongodb ./extension-sdk-mongodb
-COPY opensearch-extension-core ./opensearch-extension-core
-COPY examples/opensearch/extension ./examples/opensearch/extension
+COPY e2e-tests/e2e-extension ./e2e-tests/e2e-extension
+COPY e2e-tests/performance/fixture ./e2e-tests/performance/fixture
+COPY e2e-tests/mongo-extension-fuzz ./e2e-tests/mongo-extension-fuzz
 RUN <<'EOF' cat > Cargo.toml
 [workspace]
 resolver = "2"
 members = [
     "extension-sys-mongodb",
     "extension-sdk-mongodb",
-    "opensearch-extension-core",
-    "examples/opensearch/extension",
+    "e2e-tests/e2e-extension",
+    "e2e-tests/performance/fixture",
+    "e2e-tests/mongo-extension-fuzz",
 ]
 
 [workspace.package]
@@ -26,21 +28,27 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 EOF
-RUN cargo build -p opensearch_extension --release
+RUN mkdir /fixtures && cargo build --release -p sdk_performance_fixture -p e2e_extension \
+    && cp target/release/libsdk_performance_fixture.so /fixtures/sdk_source.so \
+    && cp target/release/libe2e_extension.so /fixtures/sdk_map.so
+RUN set -e; for stage in typed passthrough window; do \
+      cargo build --release -p e2e_extension --features "$stage"; \
+      cp target/release/libe2e_extension.so "/fixtures/sdk_$stage.so"; \
+    done
 
-FROM ${MONGO_IMAGE}
+FROM builder AS fuzz
+RUN cargo build --release -p mongo_extension_fuzz
+ENTRYPOINT ["/build/target/release/mongo_extension_fuzz"]
+
+FROM ${MONGO_IMAGE} AS mongo
 USER root
-RUN mkdir -p /etc/mongo/extensions /usr/local/lib/mongo-extensions
-COPY --from=builder /build/target/release/libopensearch_extension.so /usr/local/lib/mongo-extensions/libopensearch_extension.so
-RUN { \
-      echo 'sharedLibraryPath: /usr/local/lib/mongo-extensions/libopensearch_extension.so'; \
-      echo 'extensionOptions:'; \
-      echo '  endpoints: http://opensearch:9200'; \
-    } > /etc/mongo/extensions/opensearch.conf \
-    && chmod 644 /etc/mongo/extensions/opensearch.conf \
-    && chmod 755 /usr/local/lib/mongo-extensions/libopensearch_extension.so
-RUN mkdir -p /data/db /data/configdb \
-    && chown -R mongodb /etc/mongo/extensions /usr/local/lib/mongo-extensions /data/db /data/configdb
+COPY --from=builder /fixtures/ /usr/local/lib/mongo-extensions/
+RUN set -e; mkdir -p /etc/mongo/extensions /data/db /data/configdb; \
+    for stage in sdk_map sdk_source sdk_typed sdk_passthrough sdk_window; do \
+      echo "sharedLibraryPath: /usr/local/lib/mongo-extensions/$stage.so" > "/etc/mongo/extensions/$stage.conf"; \
+    done; \
+    printf 'extensionOptions:\n  e2eExtensionParam: sdk_manifest_probe\n' >> /etc/mongo/extensions/sdk_map.conf; \
+    chown -R mongodb /etc/mongo/extensions /usr/local/lib/mongo-extensions /data/db /data/configdb
 USER mongodb
 EXPOSE 27017
-CMD ["mongod", "--bind_ip_all", "--wiredTigerCacheSizeGB", "0.25", "--setParameter", "featureFlagExtensionsAPI=true", "--setParameter", "featureFlagExtensionsApiSignatureValidation=false", "--extensionsConfigPath", "/etc/mongo/extensions", "--loadExtensions", "opensearch"]
+CMD ["mongod", "--bind_ip_all", "--wiredTigerCacheSizeGB", "0.25", "--setParameter", "featureFlagExtensionsAPI=true", "--setParameter", "featureFlagExtensionsApiSignatureValidation=false", "--extensionsConfigPath", "/etc/mongo/extensions", "--loadExtensions", "sdk_map,sdk_source,sdk_typed,sdk_passthrough,sdk_window"]

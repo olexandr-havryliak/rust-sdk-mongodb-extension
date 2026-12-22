@@ -349,7 +349,7 @@ pub(crate) trait QueryControl {
     fn deadline_timestamp_ms(&mut self) -> ExtensionResult<Option<i64>>;
 }
 
-impl QueryControl for StageContext {
+impl QueryControl for StageContext<'_> {
     fn check_interrupt(&mut self) -> ExtensionResult<()> {
         StageContext::check_interrupt(self)
     }

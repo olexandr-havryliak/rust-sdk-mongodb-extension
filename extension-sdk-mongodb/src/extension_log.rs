@@ -20,15 +20,14 @@ fn log_with(
         return;
     }
     let lvt = unsafe { (*logger).vtable };
+    let level = if typ == MongoExtensionLogType::kDebug {
+        debug_level.clamp(1, 5) as u32
+    } else {
+        severity as u32
+    };
     let mut allow = true;
-    let st = unsafe { ((*lvt).should_log)(severity, typ, std::ptr::addr_of_mut!(allow)) };
-    if !st.is_null() {
-        unsafe {
-            let svt = (*st).vtable;
-            ((*svt).destroy)(st);
-        }
-    }
-    if !allow {
+    let st = unsafe { ((*lvt).should_log)(level, typ, std::ptr::addr_of_mut!(allow)) };
+    if unsafe { crate::status::consume(st) }.is_err() || !allow {
         return;
     }
     let bytes = message.as_bytes();
@@ -37,9 +36,9 @@ fn log_with(
         len: bytes.len() as u64,
     };
     let sev_or = match typ {
-        MongoExtensionLogType::kDebug => {
-            MongoExtensionLogMessageSeverityOrLevel { level: debug_level }
-        }
+        MongoExtensionLogType::kDebug => MongoExtensionLogMessageSeverityOrLevel {
+            level: level as i32,
+        },
         _ => MongoExtensionLogMessageSeverityOrLevel { severity },
     };
     let lm = MongoExtensionLogMessage {
