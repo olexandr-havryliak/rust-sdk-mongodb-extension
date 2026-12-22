@@ -13,6 +13,7 @@ default = ["source"]
 source = []
 transform = []
 router = []
+legacy-bind = []
 
 [dependencies]
 bson = "2.15"

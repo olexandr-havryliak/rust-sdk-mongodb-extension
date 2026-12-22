@@ -17,6 +17,28 @@ reports = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(reports)
 
 
+class BenchmarkCompatibilityTests(unittest.TestCase):
+    def test_legacy_bind_uses_compatibility_for_contracts_and_benchmarks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            abi = root / "extension-sys-mongodb/src/abi.rs"
+            abi.parent.mkdir(parents=True)
+            abi.write_text('pub bind: unsafe extern "C" fn(')
+            options = bench_run.benchmark_options(root)
+            self.assertIn("legacy-bind", options)
+            for mode in ("timing", "instructions"):
+                command = bench_run.benchmark_command(mode, options, "base", True)
+                self.assertIn("legacy-bind", command[:command.index("--")])
+
+    def test_promote_uses_default_abi(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            abi = root / "extension-sys-mongodb/src/abi.rs"
+            abi.parent.mkdir(parents=True)
+            abi.write_text('pub promote: unsafe extern "C" fn(')
+            self.assertNotIn("--features", bench_run.benchmark_options(root))
+
+
 class PerformanceReportTests(unittest.TestCase):
     def report(self, passed=True):
         return {"schema_version": 1, "topology": "replica-set", "cases": [

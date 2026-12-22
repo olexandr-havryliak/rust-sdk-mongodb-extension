@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 description = "Isolated ABI and allocation benchmarks for the Rust SDK for MongoDB Extensions"
 
+[features]
+legacy-bind = ["sdk_performance_fixture/legacy-bind"]
+
 [dependencies]
 bson = "2.15"
 extension-sdk-mongodb = { path = "../../../extension-sdk-mongodb" }

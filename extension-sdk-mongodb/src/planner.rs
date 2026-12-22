@@ -3,6 +3,7 @@ use crate::{
     byte_buf, panics::ffi_boundary, status, sys::*, ExtensionError, ExtensionResult as Result,
 };
 use bson::{Bson, Document};
+use std::marker::PhantomData;
 
 /// Serialize the inner stage arguments using the host's query shape options.
 pub type ShapeHook = fn(&Document, &QueryShape<'_>) -> Result<Document>;
@@ -79,7 +80,10 @@ impl StageHooks {
 }
 
 /// Borrowed serialization options for one query shape callback.
-pub struct QueryShape<'a>(&'a MongoExtensionHostQueryShapeOpts);
+pub struct QueryShape<'a> {
+    raw: *const MongoExtensionHostQueryShapeOpts,
+    lifetime: PhantomData<&'a MongoExtensionHostQueryShapeOpts>,
+}
 type Serialize = unsafe extern "C" fn(
     *const MongoExtensionHostQueryShapeOpts,
     MongoExtensionByteView,
@@ -89,7 +93,7 @@ impl QueryShape<'_> {
     fn serialize(&self, callback: Serialize, input: &[u8]) -> Result<Vec<u8>> {
         let mut out = std::ptr::null_mut();
         unsafe {
-            status::consume(callback(self.0, byte_buf::view(input), &mut out))?;
+            status::consume(callback(self.raw, byte_buf::view(input), &mut out))?;
             byte_buf::take_bytes(out)
         }
     }
@@ -98,18 +102,18 @@ impl QueryShape<'_> {
     }
     /// Serialize an identifier such as a collection name.
     pub fn identifier(&self, name: &str) -> Result<String> {
-        self.string(unsafe { (*self.0.vtable).serialize_identifier }, name)
+        self.string(unsafe { (*(*self.raw).vtable).serialize_identifier }, name)
     }
     /// Serialize a dotted field path.
     pub fn field_path(&self, path: &str) -> Result<String> {
-        self.string(unsafe { (*self.0.vtable).serialize_field_path }, path)
+        self.string(unsafe { (*(*self.raw).vtable).serialize_field_path }, path)
     }
     /// Apply the current literal policy to one BSON value.
     pub fn literal(&self, value: &Bson) -> Result<Bson> {
         let doc = bson::to_vec(&bson::doc! {"":value.clone()}).map_err(parse_error)?;
         // The v9.0.9 adapter reads a BSONElement inside its enclosing document.
         let bytes = self.serialize(
-            unsafe { (*self.0.vtable).serialize_literal },
+            unsafe { (*(*self.raw).vtable).serialize_literal },
             &doc[4..doc.len() - 1],
         )?;
         decode_literal(&bytes)
@@ -120,28 +124,36 @@ fn parse_error(e: impl std::fmt::Display) -> ExtensionError {
     ExtensionError::FailedToParse(e.to_string())
 }
 
-fn decode_literal(bytes: &[u8]) -> Result<Bson> {
-    // Accept the single-field document described in the header and the raw
-    // element returned by the v9.0.9 host adapter.
-    let mut wrapped;
-    let data = if bytes.len() >= 5
-        && bytes[..4]
-            == i32::try_from(bytes.len())
-                .map_err(parse_error)?
-                .to_le_bytes()
-    {
-        bytes
-    } else {
-        let len = i32::try_from(bytes.len() + 5).map_err(parse_error)?;
-        wrapped = len.to_le_bytes().to_vec();
-        wrapped.extend_from_slice(bytes);
-        wrapped.push(0);
-        &wrapped[..]
+fn unnamed_literal(bytes: &[u8]) -> Result<Bson> {
+    // A Document would merge duplicate keys before we could count the fields.
+    let doc = bson::raw::RawDocument::from_bytes(bytes).map_err(parse_error)?;
+    let mut entries = doc.iter();
+    let Some(Ok(("", value))) = entries.next() else {
+        return Err(parse_error("expected one unnamed BSON literal"));
     };
-    let mut doc = Document::from_reader(data).map_err(parse_error)?;
-    doc.remove("")
-        .filter(|_| doc.is_empty())
-        .ok_or_else(|| parse_error("expected one unnamed BSON literal"))
+    if entries.next().is_some() {
+        return Err(parse_error("expected one unnamed BSON literal"));
+    }
+    Bson::try_from(value).map_err(parse_error)
+}
+
+fn decode_literal(bytes: &[u8]) -> Result<Bson> {
+    // Raw elements can coincidentally start with their own encoded length.
+    // Only a valid single-field envelope takes precedence over the v9.0.9 format.
+    let size = i32::try_from(bytes.len()).map_err(parse_error)?;
+    if bytes.starts_with(&size.to_le_bytes()) {
+        if let Ok(value) = unnamed_literal(bytes) {
+            return Ok(value);
+        }
+    }
+    let len = size
+        .checked_add(5)
+        .ok_or_else(|| parse_error("BSON literal too large"))?;
+    let mut wrapped = Vec::with_capacity(len as usize);
+    wrapped.extend_from_slice(&len.to_le_bytes());
+    wrapped.extend_from_slice(bytes);
+    wrapped.push(0);
+    unnamed_literal(&wrapped)
 }
 
 fn boundary(f: impl FnOnce() -> Result<()>) -> *mut MongoExtensionStatus {
@@ -165,8 +177,13 @@ pub(crate) unsafe fn shape(
     *out = std::ptr::null_mut();
     boundary(|| {
         let mut args = Document::from_reader(bytes).map_err(parse_error)?;
-        if let Some(opts) = ctx.as_ref() {
-            let shape = QueryShape(opts);
+        if !ctx.is_null() {
+            // Host callbacks downcast the ABI header to a larger adapter. Keep
+            // the original pointer's provenance for access to its trailing state.
+            let shape = QueryShape {
+                raw: ctx,
+                lifetime: PhantomData,
+            };
             if let Some(custom) = hooks.query_shape {
                 args = custom(&args, &shape)?
             } else {
@@ -181,14 +198,17 @@ pub(crate) unsafe fn shape(
 }
 
 /// Requirements of downstream stages, borrowed from the host.
-pub struct PipelineDependencies<'a>(&'a MongoExtensionPipelineDependencies);
+pub struct PipelineDependencies<'a> {
+    raw: *const MongoExtensionPipelineDependencies,
+    lifetime: PhantomData<&'a MongoExtensionPipelineDependencies>,
+}
 impl PipelineDependencies<'_> {
     /// Whether downstream stages use a metadata field.
     pub fn needs_metadata(&self, name: &str) -> Result<bool> {
         let mut result = false;
         unsafe {
-            status::consume(((*self.0.vtable).needs_metadata)(
-                self.0,
+            status::consume(((*(*self.raw).vtable).needs_metadata)(
+                self.raw,
                 byte_buf::view(name.as_bytes()),
                 &mut result,
             ))?
@@ -199,8 +219,8 @@ impl PipelineDependencies<'_> {
     pub fn needs_variable(&self, name: &str) -> Result<bool> {
         let mut result = false;
         unsafe {
-            status::consume(((*self.0.vtable).needs_variable)(
-                self.0,
+            status::consume(((*(*self.raw).vtable).needs_variable)(
+                self.raw,
                 byte_buf::view(name.as_bytes()),
                 &mut result,
             ))?
@@ -210,14 +230,21 @@ impl PipelineDependencies<'_> {
     /// Whether downstream stages require all fields.
     pub fn needs_whole_document(&self) -> Result<bool> {
         let mut result = false;
-        unsafe { status::consume(((*self.0.vtable).needs_whole_document)(self.0, &mut result))? }
+        unsafe {
+            status::consume(((*(*self.raw).vtable).needs_whole_document)(
+                self.raw,
+                &mut result,
+            ))?
+        }
         Ok(result)
     }
     /// Dotted field paths, or None when the entire document is needed.
     pub fn needed_fields(&self) -> Result<Option<Vec<String>>> {
         let mut out = std::ptr::null_mut();
         let fields = unsafe {
-            status::consume(((*self.0.vtable).get_needed_fields)(self.0, &mut out))?;
+            status::consume(((*(*self.raw).vtable).get_needed_fields)(
+                self.raw, &mut out,
+            ))?;
             if out.is_null() {
                 return Ok(None);
             }
@@ -244,11 +271,15 @@ pub(crate) unsafe fn apply_dependencies(
         let Some(callback) = hooks.dependencies else {
             return Ok(());
         };
-        let deps = ctx
-            .as_ref()
-            .ok_or_else(|| parse_error("missing pipeline dependencies"))?;
+        if ctx.is_null() {
+            return Err(parse_error("missing pipeline dependencies"));
+        }
+        let deps = PipelineDependencies {
+            raw: ctx,
+            lifetime: PhantomData,
+        };
         let mut args = Document::from_reader(bytes.as_slice()).map_err(parse_error)?;
-        callback(&mut args, &PipelineDependencies(deps))?;
+        callback(&mut args, &deps)?;
         *bytes = bson::to_vec(&args).map_err(parse_error)?;
         Ok(())
     })
@@ -301,11 +332,15 @@ pub struct RewriteContext<'a> {
     raw: *const MongoExtensionPipelineRewriteContext,
     kind: RuleKind,
     erased: bool,
-    lifetime: std::marker::PhantomData<&'a MongoExtensionPipelineRewriteContext>,
+    lifetime: PhantomData<&'a MongoExtensionPipelineRewriteContext>,
 }
 impl RewriteContext<'_> {
     /// Test how many stages follow the current stage.
     pub fn has_at_least(&self, n: usize) -> Result<bool> {
+        // MongoDB compares n to the iterator distance as a signed ptrdiff_t.
+        if n > isize::MAX as usize {
+            return Ok(false);
+        }
         let mut result = false;
         unsafe {
             status::consume(((*(*self.raw).vtable).has_at_least_n_next_stages)(
@@ -316,12 +351,24 @@ impl RewriteContext<'_> {
         }
         Ok(result)
     }
-    /// Copy the serialization of a following stage before the host reuses its handle.
+    fn suffix_offset(&self, index: usize) -> Result<Option<usize>> {
+        // Host offset zero denotes the current stage. Both host operations
+        // assert that a nonzero offset is in range.
+        let Some(offset) = index.checked_add(1) else {
+            return Ok(None);
+        };
+        Ok(self.has_at_least(offset)?.then_some(offset))
+    }
+    /// Copy a following stage before the host reuses its handle. Index 0 is the
+    /// first stage after this one. Missing stages return None.
     pub fn next_stage(&self, index: usize) -> Result<Option<Document>> {
+        let Some(offset) = self.suffix_offset(index)? else {
+            return Ok(None);
+        };
         unsafe {
             let mut stage = std::ptr::null_mut();
             status::consume(((*(*self.raw).vtable).get_nth_next_stage)(
-                self.raw, index, &mut stage,
+                self.raw, offset, &mut stage,
             ))?;
             if stage.is_null() {
                 return Ok(None);
@@ -331,18 +378,22 @@ impl RewriteContext<'_> {
             byte_buf::take_document(out).map(Some)
         }
     }
-    /// Erase a following stage immediately. Host erasures cannot be rolled back.
+    /// Erase a following stage immediately. Index 0 is the first stage after this one.
+    /// Missing stages return false. Host erasures cannot be rolled back.
     pub fn erase(&mut self, index: usize) -> Result<bool> {
         if self.kind != RuleKind::Reordering {
             return Err(ExtensionError::BadValue(
                 "only reordering rules may erase stages".into(),
             ));
         }
+        let Some(offset) = self.suffix_offset(index)? else {
+            return Ok(false);
+        };
         let mut result = false;
         unsafe {
             status::consume(((*(*self.raw).vtable).erase_nth_next_stage)(
                 self.raw.cast_mut(),
-                index,
+                offset,
                 &mut result,
             ))?
         }
@@ -392,7 +443,7 @@ unsafe fn rewrite(
             raw,
             kind: rule.kind,
             erased: false,
-            lifetime: std::marker::PhantomData,
+            lifetime: PhantomData,
         };
         *out = run(rule, &mut ctx)? || ctx.erased;
         Ok(())
@@ -448,6 +499,21 @@ mod tests {
         );
     }
     #[test]
+    fn raw_document_literal_can_look_like_a_length_prefixed_document() {
+        // A one-field document with key "x" has 13 bytes of string overhead.
+        let value = doc! {"x": "a".repeat(65_537 - 13)};
+        let encoded = bson::to_vec(&doc! {"": &value}).unwrap();
+        let element = &encoded[4..encoded.len() - 1];
+        assert_eq!(element.len(), 65_539);
+        assert_eq!(&element[..4], &65_539_i32.to_le_bytes());
+        assert_eq!(decode_literal(element).unwrap(), Bson::Document(value));
+    }
+    #[test]
+    fn duplicate_unnamed_literals_are_rejected() {
+        // Two null elements with the same empty key.
+        assert!(decode_literal(&[9, 0, 0, 0, 10, 0, 10, 0, 0]).is_err());
+    }
+    #[test]
     fn rejects_named_literal() {
         assert!(decode_literal(&bson::to_vec(&doc! {"a":1}).unwrap()).is_err());
     }
@@ -485,21 +551,40 @@ mod tests {
     ) -> *mut MongoExtensionStatus {
         status::new_error_status(9, "path error")
     }
+    #[repr(C)]
+    struct ShapeAdapter {
+        base: MongoExtensionHostQueryShapeOpts,
+        replacement: &'static str,
+    }
+
+    unsafe extern "C" fn adapter_identifier(
+        ctx: *const MongoExtensionHostQueryShapeOpts,
+        _: MongoExtensionByteView,
+        out: *mut *mut MongoExtensionByteBuf,
+    ) -> *mut MongoExtensionStatus {
+        let replacement = (*ctx.cast::<ShapeAdapter>()).replacement;
+        *out = byte_buf::into_raw_byte_buf(replacement.as_bytes().to_vec());
+        status::status_ok()
+    }
+
     static OPTIONS: MongoExtensionHostQueryShapeOptsVTable =
         MongoExtensionHostQueryShapeOptsVTable {
             serialize_literal: literal,
-            serialize_identifier: identifier,
+            serialize_identifier: adapter_identifier,
             serialize_field_path: path,
         };
     fn shape_result(hooks: StageHooks) -> Result<Document> {
-        let opts = MongoExtensionHostQueryShapeOpts { vtable: &OPTIONS };
+        let opts = ShapeAdapter {
+            base: MongoExtensionHostQueryShapeOpts { vtable: &OPTIONS },
+            replacement: "from adapter",
+        };
         let mut out = std::ptr::null_mut();
         unsafe {
             status::consume(shape(
                 "$s",
                 &bson::to_vec(&doc! {"q":"secret"}).unwrap(),
                 hooks,
-                &opts,
+                std::ptr::from_ref(&opts).cast(),
                 &mut out,
             ))?;
             byte_buf::take_document(out)
@@ -513,12 +598,15 @@ mod tests {
         );
     }
     #[test]
-    fn shape_uses_custom_identifiers() {
+    fn shape_identifier_reads_state_after_abi_header() {
         let hooks = StageHooks {
             query_shape: Some(|_, opts| Ok(doc! {"field":opts.identifier("name")?})),
             ..StageHooks::DEFAULT
         };
-        assert_eq!(shape_result(hooks).unwrap(), doc! {"$s":{"field":"hashed"}});
+        assert_eq!(
+            shape_result(hooks).unwrap(),
+            doc! {"$s":{"field":"from adapter"}}
+        );
     }
     #[test]
     fn host_shape_error_propagates() {
@@ -775,7 +863,15 @@ mod tests {
             serialize_literal: echo,
         };
         let host = MongoExtensionHostQueryShapeOpts { vtable: &vt };
-        assert_eq!(QueryShape(&host).literal(&value).unwrap(), value);
+        assert_eq!(
+            QueryShape {
+                raw: &host,
+                lifetime: PhantomData
+            }
+            .literal(&value)
+            .unwrap(),
+            value
+        );
     }
     #[test]
     fn literal_null() {
@@ -840,12 +936,17 @@ mod tests {
             serialize_literal: missing,
         };
         let host = MongoExtensionHostQueryShapeOpts { vtable: &vt };
-        assert!(QueryShape(&host).literal(&Bson::Null).is_err());
+        assert!(QueryShape {
+            raw: &host,
+            lifetime: PhantomData
+        }
+        .literal(&Bson::Null)
+        .is_err());
     }
 
     #[repr(C)]
     struct Dependencies {
-        base: MongoExtensionPipelineDependenciesVTable,
+        base: MongoExtensionPipelineDependencies,
         fields: Option<Document>,
     }
     unsafe extern "C" fn unused_name(
@@ -860,14 +961,14 @@ mod tests {
         d: *const MongoExtensionPipelineDependencies,
         out: *mut bool,
     ) -> *mut MongoExtensionStatus {
-        *out = (*(*d).vtable.cast::<Dependencies>()).fields.is_none();
+        *out = (*d.cast::<Dependencies>()).fields.is_none();
         status::status_ok()
     }
     unsafe extern "C" fn fields(
         d: *const MongoExtensionPipelineDependencies,
         out: *mut *mut MongoExtensionByteBuf,
     ) -> *mut MongoExtensionStatus {
-        if let Some(doc) = &(*(*d).vtable.cast::<Dependencies>()).fields {
+        if let Some(doc) = &(*d.cast::<Dependencies>()).fields {
             *out = byte_buf::from_bson(doc).unwrap();
         }
         status::status_ok()
@@ -880,15 +981,39 @@ mod tests {
             get_needed_fields: fields,
         };
         let deps = Dependencies {
-            base: vt,
+            base: MongoExtensionPipelineDependencies { vtable: &vt },
             fields: fields_doc,
         };
-        let host = MongoExtensionPipelineDependencies {
-            vtable: std::ptr::from_ref(&deps).cast(),
+        let hooks = StageHooks {
+            dependencies: Some(|args, d| {
+                args.insert("whole", d.needs_whole_document()?);
+                if let Some(fields) = d.needed_fields()? {
+                    args.insert("fields", fields);
+                }
+                Ok(())
+            }),
+            ..StageHooks::DEFAULT
         };
-        let d = PipelineDependencies(&host);
-        assert_eq!(d.needs_whole_document()?, deps.fields.is_none());
-        d.needed_fields()
+        let mut args = bson::to_vec(&doc! {}).unwrap();
+        unsafe {
+            status::consume(apply_dependencies(
+                &mut args,
+                hooks,
+                std::ptr::from_ref(&deps).cast(),
+            ))?
+        }
+        let mut result = Document::from_reader(args.as_slice()).unwrap();
+        assert_eq!(result.get_bool("whole").unwrap(), deps.fields.is_none());
+        Ok(result
+            .remove("fields")
+            .map(|fields| bson::from_bson(fields).unwrap()))
+    }
+    #[test]
+    fn dependencies_read_field_names_after_abi_header() {
+        assert_eq!(
+            read_fields(Some(doc! {"0":"sku"})).unwrap(),
+            Some(vec!["sku".to_owned()])
+        );
     }
     #[test]
     fn whole_document_has_no_field_list() {
@@ -951,20 +1076,22 @@ mod tests {
         out: *mut *mut MongoExtensionLogicalAggStage,
     ) -> *mut MongoExtensionStatus {
         *out = std::ptr::null_mut();
-        if index == 9 {
-            return status::new_error_status(90, "stage");
+        match index {
+            1 => status::new_error_status(90, "first following stage"),
+            2 => status::status_ok(),
+            _ => status::new_error_status(92, "unexpected lookup offset"),
         }
-        status::status_ok()
     }
     unsafe extern "C" fn erase_at(
         _: *mut MongoExtensionPipelineRewriteContext,
         index: usize,
         out: *mut bool,
     ) -> *mut MongoExtensionStatus {
-        if index == 9 {
-            return status::new_error_status(91, "erase");
+        match index {
+            1 => *out = true,
+            2 => return status::new_error_status(91, "erase"),
+            _ => return status::new_error_status(93, "unexpected erase offset"),
         }
-        *out = index == 0;
         status::status_ok()
     }
     unsafe extern "C" fn at_least(
@@ -972,7 +1099,10 @@ mod tests {
         n: usize,
         out: *mut bool,
     ) -> *mut MongoExtensionStatus {
-        *out = n <= 1;
+        if n > isize::MAX as usize {
+            return status::new_error_status(94, "unrepresentable distance");
+        }
+        *out = n <= 2;
         status::status_ok()
     }
     unsafe extern "C" fn bounds(
@@ -1045,7 +1175,7 @@ mod tests {
     fn erase_error_preserves_host_code() {
         assert!(matches!(
             rewrite_case(&[RewriteRule {
-                transform: |_, c| c.erase(9),
+                transform: |_, c| c.erase(1),
                 ..MOVE
             }]),
             Err(ExtensionError::HostError { code: 91, .. })
@@ -1055,7 +1185,7 @@ mod tests {
     fn suffix_stage_count() {
         assert_eq!(
             rewrite_case(&[RewriteRule {
-                transform: |_, c| Ok(c.has_at_least(1)? && !c.has_at_least(2)?),
+                transform: |_, c| Ok(c.has_at_least(2)? && !c.has_at_least(3)?),
                 ..MOVE
             }]),
             Ok(true)
@@ -1075,11 +1205,41 @@ mod tests {
     fn suffix_stage_error() {
         assert!(matches!(
             rewrite_case(&[RewriteRule {
-                transform: |_, c| Ok(c.next_stage(9)?.is_some()),
+                transform: |_, c| Ok(c.next_stage(0)?.is_some()),
                 ..MOVE
             }]),
             Err(ExtensionError::HostError { code: 90, .. })
         ))
+    }
+    #[test]
+    fn host_may_return_null_for_available_stage() {
+        assert_eq!(
+            rewrite_case(&[RewriteRule {
+                transform: |_, c| Ok(c.next_stage(1)?.is_none()),
+                ..MOVE
+            }]),
+            Ok(true)
+        );
+    }
+    #[test]
+    fn suffix_offsets_cannot_wrap_or_exceed_host_distance() {
+        assert_eq!(
+            rewrite_case(&[RewriteRule {
+                transform: |_, c| {
+                    for index in [usize::MAX, isize::MAX as usize] {
+                        if c.has_at_least(index.saturating_add(1))?
+                            || c.next_stage(index)?.is_some()
+                            || c.erase(index)?
+                        {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                },
+                ..MOVE
+            }]),
+            Ok(true)
+        );
     }
     #[test]
     fn suffix_bounds_preserve_order() {
